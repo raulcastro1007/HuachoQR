@@ -1,0 +1,2668 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Registro de Asistencia</title>
+<script src="https://unpkg.com/@supabase/supabase-js@2">
+
+// ══ TARDANZAS ════════════════════════════════════════════════
+const GRADOS_INICIAL = ['inicial 3 años','inicial 4 años','inicial 5 años',
+                        'inicial 3 a','inicial 4 a','inicial 5 a',
+                        'inicial3','inicial4','inicial5'];
+
+function esGradoInicial(gradoNombre) {
+  if (!gradoNombre) return false;
+  const g = gradoNombre.toLowerCase().trim();
+  return g.includes('inicial');
+}
+
+function calcularTardanza(hora, est) {
+  // hora formato HH:MM:SS
+  const [h, m] = hora.split(':').map(Number);
+  const minutos = h * 60 + m;
+  const gradoNombre = est?.secciones?.grados?.nombre || '';
+  const limiteMinutos = esGradoInicial(gradoNombre) ? (8*60+10) : (7*60+35);
+  return minutos > limiteMinutos;
+}
+
+function formatoLimite(gradoNombre) {
+  return esGradoInicial(gradoNombre) ? '08:10' : '07:35';
+}
+
+// ══ SONIDOS ══════════════════════════════════════════════════
+let audioCtx = null;
+
+// Inicializar audio en el primer toque (requerido por navegadores móviles)
+document.addEventListener('touchstart', () => {
+  if (!audioCtx) {
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  }
+}, { once: false, passive: true });
+
+function reproducirSonido(tipo) {
+  try {
+    const ctx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+    if (!audioCtx) audioCtx = ctx;
+    if (ctx.state === 'suspended') ctx.resume();
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+
+    if (tipo === 'exito') {
+      // Dos tonos ascendentes: bip-bip positivo
+      osc.frequency.setValueAtTime(880, ctx.currentTime);
+      osc.frequency.setValueAtTime(1320, ctx.currentTime + 0.12);
+      gain.gain.setValueAtTime(0.3, ctx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.35);
+      osc.start(ctx.currentTime);
+      osc.stop(ctx.currentTime + 0.35);
+    } else if (tipo === 'advertencia') {
+      // Tono medio sostenido
+      osc.frequency.setValueAtTime(660, ctx.currentTime);
+      gain.gain.setValueAtTime(0.25, ctx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.3);
+      osc.start(ctx.currentTime);
+      osc.stop(ctx.currentTime + 0.3);
+    } else if (tipo === 'error') {
+      // Tono grave descendente
+      osc.frequency.setValueAtTime(440, ctx.currentTime);
+      osc.frequency.setValueAtTime(220, ctx.currentTime + 0.15);
+      gain.gain.setValueAtTime(0.3, ctx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.4);
+      osc.start(ctx.currentTime);
+      osc.stop(ctx.currentTime + 0.4);
+    }
+  } catch(e) { /* navegador sin soporte */ }
+}
+
+
+// ══ TARDANZAS JS ═════════════════════════════════════════════
+let tardanzasData = [];
+let gradoTardSeleccionado = 'todos';
+let seccionTardSeleccionada = 'todas';
+
+async function cargarTardanzas() {
+  const hoy = new Date().toISOString().split('T')[0];
+  const { data } = await db.from('asistencia')
+    .select(`hora_entrada, tardanza,
+      estudiantes(id, apellidos, nombres, documento,
+        secciones(id, nombre, grados(id, nombre)))`)
+    .eq('fecha', hoy)
+    .eq('tardanza', true)
+    .order('hora_entrada', { ascending: true });
+
+  tardanzasData = data || [];
+  renderTardanzas();
+  buildChipsTard();
+}
+
+function buildChipsTard() {
+  const gradosMap = {};
+  tardanzasData.forEach(r => {
+    const g = r.estudiantes?.secciones?.grados;
+    if (g && !gradosMap[g.id]) gradosMap[g.id] = g.nombre;
+  });
+  const ordenados = Object.entries(gradosMap).sort((a,b) => a[1].localeCompare(b[1],'es',{numeric:true}));
+  const chips = document.getElementById('chips-grado-tard');
+  if (!chips) return;
+  chips.innerHTML = `<button class="chip active" onclick="seleccionarGradoTard('todos',this)">Todos</button>` +
+    ordenados.map(([id,nom]) =>
+      `<button class="chip" onclick="seleccionarGradoTard('${id}',this)">${nom}</button>`
+    ).join('');
+}
+
+function seleccionarGradoTard(gradoId, btn) {
+  gradoTardSeleccionado    = gradoId;
+  seccionTardSeleccionada  = 'todas';
+  document.querySelectorAll('#chips-grado-tard .chip').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active');
+
+  const sw = document.getElementById('seccion-tard-wrap');
+  if (gradoId === 'todos') { sw.style.display = 'none'; renderTardanzas(); return; }
+
+  const seccionesMap = {};
+  tardanzasData
+    .filter(r => r.estudiantes?.secciones?.grados?.id === gradoId)
+    .forEach(r => {
+      const s = r.estudiantes?.secciones;
+      if (s && !seccionesMap[s.id]) seccionesMap[s.id] = s.nombre;
+    });
+  const secOrdenadas = Object.entries(seccionesMap).sort((a,b) => a[1].localeCompare(b[1]));
+  const chipsSec = document.getElementById('chips-seccion-tard');
+  chipsSec.innerHTML = `<button class="chip active" onclick="seleccionarSeccionTard('todas',this)">Todas</button>` +
+    secOrdenadas.map(([id,nom]) =>
+      `<button class="chip" onclick="seleccionarSeccionTard('${id}',this)">Sección ${nom}</button>`
+    ).join('');
+  sw.style.display = 'block';
+  renderTardanzas();
+}
+
+function seleccionarSeccionTard(secId, btn) {
+  seccionTardSeleccionada = secId;
+  document.querySelectorAll('#chips-seccion-tard .chip').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active');
+  renderTardanzas();
+}
+
+function renderTardanzas() {
+  const c   = document.getElementById('tard-container');
+  const cnt = document.getElementById('count-tardanzas');
+  const sub = document.getElementById('tard-subtitle');
+  if (!c) return;
+
+  let datos = tardanzasData;
+  if (gradoTardSeleccionado !== 'todos')
+    datos = datos.filter(r => r.estudiantes?.secciones?.grados?.id === gradoTardSeleccionado);
+  if (seccionTardSeleccionada !== 'todas')
+    datos = datos.filter(r => r.estudiantes?.secciones?.id === seccionTardSeleccionada);
+
+  cnt.textContent = datos.length;
+  if (sub) sub.textContent = datos.length ? `${datos.length} tardanza${datos.length!==1?'s':''} registrada${datos.length!==1?'s':''}` : '';
+
+  if (!datos.length) {
+    c.innerHTML = '<div class="empty-state"><div class="empty-icon">🎉</div>Sin tardanzas hoy</div>';
+    return;
+  }
+
+  c.innerHTML = datos.map((r, i) => {
+    const est     = r.estudiantes;
+    const grado   = est?.secciones?.grados?.nombre || '—';
+    const seccion = est?.secciones?.nombre || '—';
+    const limite  = formatoLimite(grado);
+    return `<div class="lista-item" style="border-left:3px solid var(--error)">
+      <div class="lista-num" style="background:#fdecea;color:var(--error)">${i+1}</div>
+      <div style="flex:1;min-width:0">
+        <div class="lista-nombre">${est.apellidos}, ${est.nombres}</div>
+        <div class="lista-meta">${grado} · Sección ${seccion} · Límite ${limite}</div>
+      </div>
+      <div style="text-align:right;flex-shrink:0">
+        <div style="color:var(--error);font-size:12px;font-weight:600">🕐 ${r.hora_entrada?.slice(0,5)||'—'}</div>
+        <div style="font-size:11px;color:var(--text3)">Tarde</div>
+      </div>
+    </div>`;
+  }).join('');
+}
+
+// ══ PANEL ADMIN ═════════════════════════════════════════════
+let adminEstData = [];
+let adminUsrData = [];
+let gradosData = [];
+let sedesData = [];
+let tieneModalidad = true;
+let rolSeleccionado = 'profesor';
+
+function abrirAdmin() {
+  document.getElementById('admin-panel').classList.remove('hidden');
+  document.getElementById('fab-admin').classList.add('hidden');
+  cargarAdminEst();
+  cargarAdminUsr();
+  cargarGradosSedes();
+}
+
+function cerrarAdmin() {
+  document.getElementById('admin-panel').classList.add('hidden');
+  document.getElementById('fab-admin').classList.remove('hidden');
+  cancelarFormEst();
+  cancelarFormUsr();
+}
+
+function switchAdminTab(tab) {
+  document.querySelectorAll('.admin-tab').forEach((t,i) =>
+    t.classList.toggle('active', (i===0)===(tab==='estudiantes')));
+  document.getElementById('admin-tab-estudiantes').classList.toggle('active', tab==='estudiantes');
+  document.getElementById('admin-tab-usuarios').classList.toggle('active', tab==='usuarios');
+}
+
+// ── Mostrar FAB solo para admin ──────────────────────────────
+function mostrarFabAdmin() {
+  const fab = document.getElementById('fab-admin');
+  if (usuarioActual?.rol === 'admin') {
+    fab.classList.remove('hidden');
+  } else {
+    fab.classList.add('hidden');
+  }
+}
+
+// ── Cargar datos ─────────────────────────────────────────────
+async function cargarGradosSedes() {
+  const [{ data: grados }, { data: sedes }] = await Promise.all([
+    db.from('grados').select('id, nombre').order('nombre'),
+    db.from('sedes').select('id, nombre').order('nombre'),
+  ]);
+  gradosData = grados || [];
+  sedesData  = sedes  || [];
+
+  // Poblar selects de grado y sede en formulario estudiante
+  const selGrado = document.getElementById('est-grado');
+  if (selGrado) {
+    selGrado.innerHTML = '<option value="">Seleccionar grado...</option>' +
+      gradosData.map(g => `<option value="${g.id}">${g.nombre}</option>`).join('');
+  }
+  ['est-sede','usr-sede'].forEach(id => {
+    const sel = document.getElementById(id);
+    if (sel) sel.innerHTML = '<option value="">Seleccionar sede...</option>' +
+      sedesData.map(s => `<option value="${s.id}">${s.nombre}</option>`).join('');
+  });
+}
+
+async function cargarSeccionesForm() {
+  const gradoId = document.getElementById('est-grado').value;
+  const sel = document.getElementById('est-seccion');
+  sel.innerHTML = '<option value="">Seleccionar sección...</option>';
+  if (!gradoId) return;
+  const { data } = await db.from('secciones').select('id,nombre').eq('grado_id', gradoId).order('nombre');
+  sel.innerHTML = '<option value="">Seleccionar sección...</option>' +
+    (data||[]).map(s => `<option value="${s.id}">Sección ${s.nombre}</option>`).join('');
+}
+
+// ── ESTUDIANTES ──────────────────────────────────────────────
+async function cargarAdminEst() {
+  const { data } = await db.from('estudiantes')
+    .select('id, apellidos, nombres, documento, tipo_documento, tiene_modalidad, tipo_modalidad, sede_id, seccion_id, secciones(nombre, grados(nombre)), sedes(nombre)')
+    .order('apellidos');
+  adminEstData = data || [];
+  renderAdminEst(adminEstData);
+}
+
+function filtrarAdminEst() {
+  const q = document.getElementById('admin-buscar-est').value.toLowerCase();
+  const filtrado = q
+    ? adminEstData.filter(e => (e.apellidos+' '+e.nombres).toLowerCase().includes(q) || e.documento.includes(q))
+    : adminEstData;
+  renderAdminEst(filtrado);
+}
+
+function renderAdminEst(data) {
+  const c = document.getElementById('admin-lista-est');
+  if (!data.length) { c.innerHTML = '<div class="empty-state"><div class="empty-icon">👩‍🎓</div>Sin estudiantes</div>'; return; }
+  c.innerHTML = data.map(e => `
+    <div class="admin-item">
+      <div class="admin-item-info">
+        <div class="admin-item-nombre">${e.apellidos}, ${e.nombres}</div>
+        <div class="admin-item-meta">${e.secciones?.grados?.nombre||'—'} · Sec. ${e.secciones?.nombre||'—'} · ${e.documento}</div>
+      </div>
+      <div class="admin-item-actions">
+        <button class="btn-icon" onclick="mostrarFormEst('${e.id}')" title="Editar">✏️</button>
+        <button class="btn-icon danger" onclick="eliminarEstudiante('${e.id}','${e.apellidos} ${e.nombres}')" title="Eliminar">🗑️</button>
+      </div>
+    </div>`).join('');
+}
+
+function toggleModalidad(val) {
+  tieneModalidad = val;
+  document.getElementById('modal-si').classList.toggle('active', val);
+  document.getElementById('modal-no').classList.toggle('active', !val);
+  document.getElementById('tipo-modal-wrap').classList.toggle('hidden', !val);
+}
+
+function mostrarFormEst(id) {
+  const form = document.getElementById('form-est');
+  form.classList.remove('hidden');
+  form.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  document.getElementById('est-id').value = '';
+  document.getElementById('est-apellidos').value = '';
+  document.getElementById('est-nombres').value = '';
+  document.getElementById('est-documento').value = '';
+  document.getElementById('est-tipo-doc').value = 'dni';
+  document.getElementById('est-grado').value = '';
+  document.getElementById('est-seccion').innerHTML = '<option value="">Seleccionar sección...</option>';
+  document.getElementById('est-sede').value = '';
+  document.getElementById('est-tipo-modal').value = 'permiso_solo';
+  toggleModalidad(true);
+
+  if (!id) {
+    document.getElementById('form-est-title').textContent = 'Nuevo estudiante';
+    return;
+  }
+  // Editar: rellenar formulario
+  document.getElementById('form-est-title').textContent = 'Editar estudiante';
+  const est = adminEstData.find(e => e.id === id);
+  if (!est) return;
+  document.getElementById('est-id').value           = est.id;
+  document.getElementById('est-apellidos').value    = est.apellidos;
+  document.getElementById('est-nombres').value      = est.nombres;
+  document.getElementById('est-documento').value    = est.documento;
+  document.getElementById('est-tipo-doc').value     = est.tipo_documento;
+  document.getElementById('est-sede').value         = est.sede_id || '';
+  toggleModalidad(est.tiene_modalidad);
+  document.getElementById('est-tipo-modal').value   = est.tipo_modalidad || 'permiso_solo';
+
+  // Cargar grado y sección
+  if (est.seccion_id) {
+    db.from('secciones').select('id, nombre, grado_id').eq('id', est.seccion_id).single().then(({ data: sec }) => {
+      if (!sec) return;
+      document.getElementById('est-grado').value = sec.grado_id;
+      cargarSeccionesForm().then(() => {
+        document.getElementById('est-seccion').value = sec.id;
+      });
+    });
+  }
+}
+
+function cancelarFormEst() {
+  document.getElementById('form-est')?.classList.add('hidden');
+}
+
+async function guardarEstudiante() {
+  const id       = document.getElementById('est-id').value;
+  const apellidos= document.getElementById('est-apellidos').value.trim().toUpperCase();
+  const nombres  = document.getElementById('est-nombres').value.trim().toUpperCase();
+  const doc      = document.getElementById('est-documento').value.trim();
+  const tipoDoc  = document.getElementById('est-tipo-doc').value;
+  const seccionId= document.getElementById('est-seccion').value;
+  const sedeId   = document.getElementById('est-sede').value;
+  const tipoModal= document.getElementById('est-tipo-modal').value;
+
+  if (!apellidos || !nombres || !doc || !seccionId || !sedeId) {
+    alert('Completa todos los campos obligatorios.'); return;
+  }
+
+  const payload = {
+    apellidos, nombres,
+    documento:       doc,
+    tipo_documento:  tipoDoc,
+    qr_codigo:       doc.toUpperCase(),
+    seccion_id:      seccionId,
+    sede_id:         sedeId,
+    tiene_modalidad: tieneModalidad,
+    tipo_modalidad:  tieneModalidad ? tipoModal : null,
+  };
+
+  let error;
+  if (id) {
+    ({ error } = await db.from('estudiantes').update(payload).eq('id', id));
+  } else {
+    ({ error } = await db.from('estudiantes').insert(payload));
+  }
+
+  if (error) { alert('Error: ' + error.message); return; }
+  cancelarFormEst();
+  await cargarAdminEst();
+  document.getElementById('admin-buscar-est').value = '';
+}
+
+async function eliminarEstudiante(id, nombre) {
+  if (!confirm(`¿Eliminar a ${nombre}? Esta acción no se puede deshacer.`)) return;
+  const { error } = await db.from('estudiantes').delete().eq('id', id);
+  if (error) { alert('Error: ' + error.message); return; }
+  await cargarAdminEst();
+}
+
+// ── USUARIOS ─────────────────────────────────────────────────
+async function cargarAdminUsr() {
+  const { data } = await db.from('usuarios')
+    .select('id, nombre, email, rol, sede_id, sedes(nombre)')
+    .order('nombre');
+  adminUsrData = data || [];
+  renderAdminUsr(adminUsrData);
+}
+
+function filtrarAdminUsr() {
+  const q = document.getElementById('admin-buscar-usr').value.toLowerCase();
+  const filtrado = q
+    ? adminUsrData.filter(u => u.nombre.toLowerCase().includes(q) || u.email.toLowerCase().includes(q))
+    : adminUsrData;
+  renderAdminUsr(filtrado);
+}
+
+const TAG_ROL = { admin:'tag-admin', profesor:'tag-profesor', directivo:'tag-directivo' };
+const LABEL_ROL = { admin:'⚙️ Admin', profesor:'👨‍🏫 Profesor', directivo:'👑 Directivo' };
+
+function renderAdminUsr(data) {
+  const c = document.getElementById('admin-lista-usr');
+  if (!data.length) { c.innerHTML = '<div class="empty-state"><div class="empty-icon">👤</div>Sin usuarios</div>'; return; }
+  c.innerHTML = data.map(u => `
+    <div class="admin-item">
+      <div class="admin-item-info">
+        <div class="admin-item-nombre" style="display:flex;align-items:center;gap:8px">
+          ${u.nombre}
+          <span class="modal-tag ${TAG_ROL[u.rol]||'tag-profesor'}">${LABEL_ROL[u.rol]||u.rol}</span>
+        </div>
+        <div class="admin-item-meta">${u.email} · ${u.sedes?.nombre||'Sin sede'}</div>
+      </div>
+      <div class="admin-item-actions">
+        <button class="btn-icon" onclick="mostrarFormUsr('${u.id}')" title="Editar">✏️</button>
+        <button class="btn-icon danger" onclick="eliminarUsuario('${u.id}','${u.nombre}')" title="Eliminar">🗑️</button>
+      </div>
+    </div>`).join('');
+}
+
+function selRol(rol, btn) {
+  rolSeleccionado = rol;
+  document.querySelectorAll('.rol-chip').forEach(b => {
+    if (['profesor','directivo','admin'].some(r => b.textContent.includes(r.charAt(0).toUpperCase()+r.slice(1)) || b.onclick?.toString().includes(r)))
+      b.classList.remove('active');
+  });
+  btn.classList.add('active');
+  document.getElementById('usr-rol').value = rol;
+}
+
+function mostrarFormUsr(id) {
+  const form = document.getElementById('form-usr');
+  form.classList.remove('hidden');
+  form.scrollIntoView({ behavior:'smooth', block:'start' });
+  document.getElementById('usr-id').value       = '';
+  document.getElementById('usr-nombre').value   = '';
+  document.getElementById('usr-email').value    = '';
+  document.getElementById('usr-password').value = '';
+  document.getElementById('usr-sede').value     = '';
+  document.getElementById('usr-rol').value      = 'profesor';
+  document.querySelectorAll('#form-usr .rol-chip').forEach((b,i) => b.classList.toggle('active', i===0));
+  document.getElementById('usr-pass-wrap').classList.remove('hidden');
+
+  if (!id) { document.getElementById('form-usr-title').textContent = 'Nuevo usuario'; return; }
+
+  document.getElementById('form-usr-title').textContent = 'Editar usuario';
+  document.getElementById('usr-pass-wrap').classList.add('hidden'); // no cambiar pass al editar
+  const usr = adminUsrData.find(u => u.id === id);
+  if (!usr) return;
+  document.getElementById('usr-id').value     = usr.id;
+  document.getElementById('usr-nombre').value = usr.nombre;
+  document.getElementById('usr-email').value  = usr.email;
+  document.getElementById('usr-sede').value   = usr.sede_id || '';
+  document.getElementById('usr-rol').value    = usr.rol;
+  document.querySelectorAll('#form-usr .rol-chip').forEach(b => {
+    const r = b.getAttribute('onclick')?.match(/'(\w+)'/)?.[1];
+    b.classList.toggle('active', r === usr.rol);
+  });
+}
+
+function cancelarFormUsr() {
+  document.getElementById('form-usr')?.classList.add('hidden');
+}
+
+async function guardarUsuario() {
+  const id     = document.getElementById('usr-id').value;
+  const nombre = document.getElementById('usr-nombre').value.trim();
+  const email  = document.getElementById('usr-email').value.trim();
+  const pass   = document.getElementById('usr-password').value;
+  const sedeId = document.getElementById('usr-sede').value;
+  const rol    = document.getElementById('usr-rol').value;
+
+  if (!nombre || !email || !sedeId) { alert('Completa todos los campos.'); return; }
+
+  if (id) {
+    // Editar — solo actualiza tabla usuarios
+    const { error } = await db.from('usuarios').update({ nombre, rol, sede_id: sedeId }).eq('id', id);
+    if (error) { alert('Error: ' + error.message); return; }
+  } else {
+    // Crear — llama a Supabase Admin API a través de una Edge Function
+    // Por ahora usa SQL directo vía RPC para crear el auth user
+    if (!pass || pass.length < 6) { alert('La contraseña debe tener al menos 6 caracteres.'); return; }
+
+    // Crear usuario en auth usando signup (se confirma automáticamente con el trigger)
+    const { data: authData, error: authErr } = await db.auth.signUp({
+      email, password: pass,
+      options: { data: { nombre, rol } }
+    });
+    if (authErr) { alert('Error al crear usuario: ' + authErr.message); return; }
+
+    // Actualizar sede y rol en tabla usuarios (el trigger ya creó la fila)
+    if (authData?.user) {
+      await db.from('usuarios').update({ nombre, rol, sede_id: sedeId }).eq('id', authData.user.id);
+      // Confirmar email automáticamente
+      await supabaseAdmin('UPDATE auth.users SET email_confirmed_at = now() WHERE id = $1', [authData.user.id]);
+    }
+  }
+
+  cancelarFormUsr();
+  await cargarAdminUsr();
+  document.getElementById('admin-buscar-usr').value = '';
+}
+
+async function eliminarUsuario(id, nombre) {
+  if (!confirm(`¿Eliminar usuario ${nombre}? Esta acción no se puede deshacer.`)) return;
+  const { error } = await db.from('usuarios').delete().eq('id', id);
+  if (error) { alert('Error: ' + error.message); return; }
+  await cargarAdminUsr();
+}
+
+</script>
+<script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js">
+
+// ══ TARDANZAS ════════════════════════════════════════════════
+const GRADOS_INICIAL = ['inicial 3 años','inicial 4 años','inicial 5 años',
+                        'inicial 3 a','inicial 4 a','inicial 5 a',
+                        'inicial3','inicial4','inicial5'];
+
+function esGradoInicial(gradoNombre) {
+  if (!gradoNombre) return false;
+  const g = gradoNombre.toLowerCase().trim();
+  return g.includes('inicial');
+}
+
+function calcularTardanza(hora, est) {
+  // hora formato HH:MM:SS
+  const [h, m] = hora.split(':').map(Number);
+  const minutos = h * 60 + m;
+  const gradoNombre = est?.secciones?.grados?.nombre || '';
+  const limiteMinutos = esGradoInicial(gradoNombre) ? (8*60+10) : (7*60+35);
+  return minutos > limiteMinutos;
+}
+
+function formatoLimite(gradoNombre) {
+  return esGradoInicial(gradoNombre) ? '08:10' : '07:35';
+}
+
+// ══ SONIDOS ══════════════════════════════════════════════════
+let audioCtx = null;
+
+// Inicializar audio en el primer toque (requerido por navegadores móviles)
+document.addEventListener('touchstart', () => {
+  if (!audioCtx) {
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  }
+}, { once: false, passive: true });
+
+function reproducirSonido(tipo) {
+  try {
+    const ctx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+    if (!audioCtx) audioCtx = ctx;
+    if (ctx.state === 'suspended') ctx.resume();
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+
+    if (tipo === 'exito') {
+      // Dos tonos ascendentes: bip-bip positivo
+      osc.frequency.setValueAtTime(880, ctx.currentTime);
+      osc.frequency.setValueAtTime(1320, ctx.currentTime + 0.12);
+      gain.gain.setValueAtTime(0.3, ctx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.35);
+      osc.start(ctx.currentTime);
+      osc.stop(ctx.currentTime + 0.35);
+    } else if (tipo === 'advertencia') {
+      // Tono medio sostenido
+      osc.frequency.setValueAtTime(660, ctx.currentTime);
+      gain.gain.setValueAtTime(0.25, ctx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.3);
+      osc.start(ctx.currentTime);
+      osc.stop(ctx.currentTime + 0.3);
+    } else if (tipo === 'error') {
+      // Tono grave descendente
+      osc.frequency.setValueAtTime(440, ctx.currentTime);
+      osc.frequency.setValueAtTime(220, ctx.currentTime + 0.15);
+      gain.gain.setValueAtTime(0.3, ctx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.4);
+      osc.start(ctx.currentTime);
+      osc.stop(ctx.currentTime + 0.4);
+    }
+  } catch(e) { /* navegador sin soporte */ }
+}
+
+
+// ══ TARDANZAS JS ═════════════════════════════════════════════
+let tardanzasData = [];
+let gradoTardSeleccionado = 'todos';
+let seccionTardSeleccionada = 'todas';
+
+async function cargarTardanzas() {
+  const hoy = new Date().toISOString().split('T')[0];
+  const { data } = await db.from('asistencia')
+    .select(`hora_entrada, tardanza,
+      estudiantes(id, apellidos, nombres, documento,
+        secciones(id, nombre, grados(id, nombre)))`)
+    .eq('fecha', hoy)
+    .eq('tardanza', true)
+    .order('hora_entrada', { ascending: true });
+
+  tardanzasData = data || [];
+  renderTardanzas();
+  buildChipsTard();
+}
+
+function buildChipsTard() {
+  const gradosMap = {};
+  tardanzasData.forEach(r => {
+    const g = r.estudiantes?.secciones?.grados;
+    if (g && !gradosMap[g.id]) gradosMap[g.id] = g.nombre;
+  });
+  const ordenados = Object.entries(gradosMap).sort((a,b) => a[1].localeCompare(b[1],'es',{numeric:true}));
+  const chips = document.getElementById('chips-grado-tard');
+  if (!chips) return;
+  chips.innerHTML = `<button class="chip active" onclick="seleccionarGradoTard('todos',this)">Todos</button>` +
+    ordenados.map(([id,nom]) =>
+      `<button class="chip" onclick="seleccionarGradoTard('${id}',this)">${nom}</button>`
+    ).join('');
+}
+
+function seleccionarGradoTard(gradoId, btn) {
+  gradoTardSeleccionado    = gradoId;
+  seccionTardSeleccionada  = 'todas';
+  document.querySelectorAll('#chips-grado-tard .chip').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active');
+
+  const sw = document.getElementById('seccion-tard-wrap');
+  if (gradoId === 'todos') { sw.style.display = 'none'; renderTardanzas(); return; }
+
+  const seccionesMap = {};
+  tardanzasData
+    .filter(r => r.estudiantes?.secciones?.grados?.id === gradoId)
+    .forEach(r => {
+      const s = r.estudiantes?.secciones;
+      if (s && !seccionesMap[s.id]) seccionesMap[s.id] = s.nombre;
+    });
+  const secOrdenadas = Object.entries(seccionesMap).sort((a,b) => a[1].localeCompare(b[1]));
+  const chipsSec = document.getElementById('chips-seccion-tard');
+  chipsSec.innerHTML = `<button class="chip active" onclick="seleccionarSeccionTard('todas',this)">Todas</button>` +
+    secOrdenadas.map(([id,nom]) =>
+      `<button class="chip" onclick="seleccionarSeccionTard('${id}',this)">Sección ${nom}</button>`
+    ).join('');
+  sw.style.display = 'block';
+  renderTardanzas();
+}
+
+function seleccionarSeccionTard(secId, btn) {
+  seccionTardSeleccionada = secId;
+  document.querySelectorAll('#chips-seccion-tard .chip').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active');
+  renderTardanzas();
+}
+
+function renderTardanzas() {
+  const c   = document.getElementById('tard-container');
+  const cnt = document.getElementById('count-tardanzas');
+  const sub = document.getElementById('tard-subtitle');
+  if (!c) return;
+
+  let datos = tardanzasData;
+  if (gradoTardSeleccionado !== 'todos')
+    datos = datos.filter(r => r.estudiantes?.secciones?.grados?.id === gradoTardSeleccionado);
+  if (seccionTardSeleccionada !== 'todas')
+    datos = datos.filter(r => r.estudiantes?.secciones?.id === seccionTardSeleccionada);
+
+  cnt.textContent = datos.length;
+  if (sub) sub.textContent = datos.length ? `${datos.length} tardanza${datos.length!==1?'s':''} registrada${datos.length!==1?'s':''}` : '';
+
+  if (!datos.length) {
+    c.innerHTML = '<div class="empty-state"><div class="empty-icon">🎉</div>Sin tardanzas hoy</div>';
+    return;
+  }
+
+  c.innerHTML = datos.map((r, i) => {
+    const est     = r.estudiantes;
+    const grado   = est?.secciones?.grados?.nombre || '—';
+    const seccion = est?.secciones?.nombre || '—';
+    const limite  = formatoLimite(grado);
+    return `<div class="lista-item" style="border-left:3px solid var(--error)">
+      <div class="lista-num" style="background:#fdecea;color:var(--error)">${i+1}</div>
+      <div style="flex:1;min-width:0">
+        <div class="lista-nombre">${est.apellidos}, ${est.nombres}</div>
+        <div class="lista-meta">${grado} · Sección ${seccion} · Límite ${limite}</div>
+      </div>
+      <div style="text-align:right;flex-shrink:0">
+        <div style="color:var(--error);font-size:12px;font-weight:600">🕐 ${r.hora_entrada?.slice(0,5)||'—'}</div>
+        <div style="font-size:11px;color:var(--text3)">Tarde</div>
+      </div>
+    </div>`;
+  }).join('');
+}
+
+// ══ PANEL ADMIN ═════════════════════════════════════════════
+let adminEstData = [];
+let adminUsrData = [];
+let gradosData = [];
+let sedesData = [];
+let tieneModalidad = true;
+let rolSeleccionado = 'profesor';
+
+function abrirAdmin() {
+  document.getElementById('admin-panel').classList.remove('hidden');
+  document.getElementById('fab-admin').classList.add('hidden');
+  cargarAdminEst();
+  cargarAdminUsr();
+  cargarGradosSedes();
+}
+
+function cerrarAdmin() {
+  document.getElementById('admin-panel').classList.add('hidden');
+  document.getElementById('fab-admin').classList.remove('hidden');
+  cancelarFormEst();
+  cancelarFormUsr();
+}
+
+function switchAdminTab(tab) {
+  document.querySelectorAll('.admin-tab').forEach((t,i) =>
+    t.classList.toggle('active', (i===0)===(tab==='estudiantes')));
+  document.getElementById('admin-tab-estudiantes').classList.toggle('active', tab==='estudiantes');
+  document.getElementById('admin-tab-usuarios').classList.toggle('active', tab==='usuarios');
+}
+
+// ── Mostrar FAB solo para admin ──────────────────────────────
+function mostrarFabAdmin() {
+  const fab = document.getElementById('fab-admin');
+  if (usuarioActual?.rol === 'admin') {
+    fab.classList.remove('hidden');
+  } else {
+    fab.classList.add('hidden');
+  }
+}
+
+// ── Cargar datos ─────────────────────────────────────────────
+async function cargarGradosSedes() {
+  const [{ data: grados }, { data: sedes }] = await Promise.all([
+    db.from('grados').select('id, nombre').order('nombre'),
+    db.from('sedes').select('id, nombre').order('nombre'),
+  ]);
+  gradosData = grados || [];
+  sedesData  = sedes  || [];
+
+  // Poblar selects de grado y sede en formulario estudiante
+  const selGrado = document.getElementById('est-grado');
+  if (selGrado) {
+    selGrado.innerHTML = '<option value="">Seleccionar grado...</option>' +
+      gradosData.map(g => `<option value="${g.id}">${g.nombre}</option>`).join('');
+  }
+  ['est-sede','usr-sede'].forEach(id => {
+    const sel = document.getElementById(id);
+    if (sel) sel.innerHTML = '<option value="">Seleccionar sede...</option>' +
+      sedesData.map(s => `<option value="${s.id}">${s.nombre}</option>`).join('');
+  });
+}
+
+async function cargarSeccionesForm() {
+  const gradoId = document.getElementById('est-grado').value;
+  const sel = document.getElementById('est-seccion');
+  sel.innerHTML = '<option value="">Seleccionar sección...</option>';
+  if (!gradoId) return;
+  const { data } = await db.from('secciones').select('id,nombre').eq('grado_id', gradoId).order('nombre');
+  sel.innerHTML = '<option value="">Seleccionar sección...</option>' +
+    (data||[]).map(s => `<option value="${s.id}">Sección ${s.nombre}</option>`).join('');
+}
+
+// ── ESTUDIANTES ──────────────────────────────────────────────
+async function cargarAdminEst() {
+  const { data } = await db.from('estudiantes')
+    .select('id, apellidos, nombres, documento, tipo_documento, tiene_modalidad, tipo_modalidad, sede_id, seccion_id, secciones(nombre, grados(nombre)), sedes(nombre)')
+    .order('apellidos');
+  adminEstData = data || [];
+  renderAdminEst(adminEstData);
+}
+
+function filtrarAdminEst() {
+  const q = document.getElementById('admin-buscar-est').value.toLowerCase();
+  const filtrado = q
+    ? adminEstData.filter(e => (e.apellidos+' '+e.nombres).toLowerCase().includes(q) || e.documento.includes(q))
+    : adminEstData;
+  renderAdminEst(filtrado);
+}
+
+function renderAdminEst(data) {
+  const c = document.getElementById('admin-lista-est');
+  if (!data.length) { c.innerHTML = '<div class="empty-state"><div class="empty-icon">👩‍🎓</div>Sin estudiantes</div>'; return; }
+  c.innerHTML = data.map(e => `
+    <div class="admin-item">
+      <div class="admin-item-info">
+        <div class="admin-item-nombre">${e.apellidos}, ${e.nombres}</div>
+        <div class="admin-item-meta">${e.secciones?.grados?.nombre||'—'} · Sec. ${e.secciones?.nombre||'—'} · ${e.documento}</div>
+      </div>
+      <div class="admin-item-actions">
+        <button class="btn-icon" onclick="mostrarFormEst('${e.id}')" title="Editar">✏️</button>
+        <button class="btn-icon danger" onclick="eliminarEstudiante('${e.id}','${e.apellidos} ${e.nombres}')" title="Eliminar">🗑️</button>
+      </div>
+    </div>`).join('');
+}
+
+function toggleModalidad(val) {
+  tieneModalidad = val;
+  document.getElementById('modal-si').classList.toggle('active', val);
+  document.getElementById('modal-no').classList.toggle('active', !val);
+  document.getElementById('tipo-modal-wrap').classList.toggle('hidden', !val);
+}
+
+function mostrarFormEst(id) {
+  const form = document.getElementById('form-est');
+  form.classList.remove('hidden');
+  form.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  document.getElementById('est-id').value = '';
+  document.getElementById('est-apellidos').value = '';
+  document.getElementById('est-nombres').value = '';
+  document.getElementById('est-documento').value = '';
+  document.getElementById('est-tipo-doc').value = 'dni';
+  document.getElementById('est-grado').value = '';
+  document.getElementById('est-seccion').innerHTML = '<option value="">Seleccionar sección...</option>';
+  document.getElementById('est-sede').value = '';
+  document.getElementById('est-tipo-modal').value = 'permiso_solo';
+  toggleModalidad(true);
+
+  if (!id) {
+    document.getElementById('form-est-title').textContent = 'Nuevo estudiante';
+    return;
+  }
+  // Editar: rellenar formulario
+  document.getElementById('form-est-title').textContent = 'Editar estudiante';
+  const est = adminEstData.find(e => e.id === id);
+  if (!est) return;
+  document.getElementById('est-id').value           = est.id;
+  document.getElementById('est-apellidos').value    = est.apellidos;
+  document.getElementById('est-nombres').value      = est.nombres;
+  document.getElementById('est-documento').value    = est.documento;
+  document.getElementById('est-tipo-doc').value     = est.tipo_documento;
+  document.getElementById('est-sede').value         = est.sede_id || '';
+  toggleModalidad(est.tiene_modalidad);
+  document.getElementById('est-tipo-modal').value   = est.tipo_modalidad || 'permiso_solo';
+
+  // Cargar grado y sección
+  if (est.seccion_id) {
+    db.from('secciones').select('id, nombre, grado_id').eq('id', est.seccion_id).single().then(({ data: sec }) => {
+      if (!sec) return;
+      document.getElementById('est-grado').value = sec.grado_id;
+      cargarSeccionesForm().then(() => {
+        document.getElementById('est-seccion').value = sec.id;
+      });
+    });
+  }
+}
+
+function cancelarFormEst() {
+  document.getElementById('form-est')?.classList.add('hidden');
+}
+
+async function guardarEstudiante() {
+  const id       = document.getElementById('est-id').value;
+  const apellidos= document.getElementById('est-apellidos').value.trim().toUpperCase();
+  const nombres  = document.getElementById('est-nombres').value.trim().toUpperCase();
+  const doc      = document.getElementById('est-documento').value.trim();
+  const tipoDoc  = document.getElementById('est-tipo-doc').value;
+  const seccionId= document.getElementById('est-seccion').value;
+  const sedeId   = document.getElementById('est-sede').value;
+  const tipoModal= document.getElementById('est-tipo-modal').value;
+
+  if (!apellidos || !nombres || !doc || !seccionId || !sedeId) {
+    alert('Completa todos los campos obligatorios.'); return;
+  }
+
+  const payload = {
+    apellidos, nombres,
+    documento:       doc,
+    tipo_documento:  tipoDoc,
+    qr_codigo:       doc.toUpperCase(),
+    seccion_id:      seccionId,
+    sede_id:         sedeId,
+    tiene_modalidad: tieneModalidad,
+    tipo_modalidad:  tieneModalidad ? tipoModal : null,
+  };
+
+  let error;
+  if (id) {
+    ({ error } = await db.from('estudiantes').update(payload).eq('id', id));
+  } else {
+    ({ error } = await db.from('estudiantes').insert(payload));
+  }
+
+  if (error) { alert('Error: ' + error.message); return; }
+  cancelarFormEst();
+  await cargarAdminEst();
+  document.getElementById('admin-buscar-est').value = '';
+}
+
+async function eliminarEstudiante(id, nombre) {
+  if (!confirm(`¿Eliminar a ${nombre}? Esta acción no se puede deshacer.`)) return;
+  const { error } = await db.from('estudiantes').delete().eq('id', id);
+  if (error) { alert('Error: ' + error.message); return; }
+  await cargarAdminEst();
+}
+
+// ── USUARIOS ─────────────────────────────────────────────────
+async function cargarAdminUsr() {
+  const { data } = await db.from('usuarios')
+    .select('id, nombre, email, rol, sede_id, sedes(nombre)')
+    .order('nombre');
+  adminUsrData = data || [];
+  renderAdminUsr(adminUsrData);
+}
+
+function filtrarAdminUsr() {
+  const q = document.getElementById('admin-buscar-usr').value.toLowerCase();
+  const filtrado = q
+    ? adminUsrData.filter(u => u.nombre.toLowerCase().includes(q) || u.email.toLowerCase().includes(q))
+    : adminUsrData;
+  renderAdminUsr(filtrado);
+}
+
+const TAG_ROL = { admin:'tag-admin', profesor:'tag-profesor', directivo:'tag-directivo' };
+const LABEL_ROL = { admin:'⚙️ Admin', profesor:'👨‍🏫 Profesor', directivo:'👑 Directivo' };
+
+function renderAdminUsr(data) {
+  const c = document.getElementById('admin-lista-usr');
+  if (!data.length) { c.innerHTML = '<div class="empty-state"><div class="empty-icon">👤</div>Sin usuarios</div>'; return; }
+  c.innerHTML = data.map(u => `
+    <div class="admin-item">
+      <div class="admin-item-info">
+        <div class="admin-item-nombre" style="display:flex;align-items:center;gap:8px">
+          ${u.nombre}
+          <span class="modal-tag ${TAG_ROL[u.rol]||'tag-profesor'}">${LABEL_ROL[u.rol]||u.rol}</span>
+        </div>
+        <div class="admin-item-meta">${u.email} · ${u.sedes?.nombre||'Sin sede'}</div>
+      </div>
+      <div class="admin-item-actions">
+        <button class="btn-icon" onclick="mostrarFormUsr('${u.id}')" title="Editar">✏️</button>
+        <button class="btn-icon danger" onclick="eliminarUsuario('${u.id}','${u.nombre}')" title="Eliminar">🗑️</button>
+      </div>
+    </div>`).join('');
+}
+
+function selRol(rol, btn) {
+  rolSeleccionado = rol;
+  document.querySelectorAll('.rol-chip').forEach(b => {
+    if (['profesor','directivo','admin'].some(r => b.textContent.includes(r.charAt(0).toUpperCase()+r.slice(1)) || b.onclick?.toString().includes(r)))
+      b.classList.remove('active');
+  });
+  btn.classList.add('active');
+  document.getElementById('usr-rol').value = rol;
+}
+
+function mostrarFormUsr(id) {
+  const form = document.getElementById('form-usr');
+  form.classList.remove('hidden');
+  form.scrollIntoView({ behavior:'smooth', block:'start' });
+  document.getElementById('usr-id').value       = '';
+  document.getElementById('usr-nombre').value   = '';
+  document.getElementById('usr-email').value    = '';
+  document.getElementById('usr-password').value = '';
+  document.getElementById('usr-sede').value     = '';
+  document.getElementById('usr-rol').value      = 'profesor';
+  document.querySelectorAll('#form-usr .rol-chip').forEach((b,i) => b.classList.toggle('active', i===0));
+  document.getElementById('usr-pass-wrap').classList.remove('hidden');
+
+  if (!id) { document.getElementById('form-usr-title').textContent = 'Nuevo usuario'; return; }
+
+  document.getElementById('form-usr-title').textContent = 'Editar usuario';
+  document.getElementById('usr-pass-wrap').classList.add('hidden'); // no cambiar pass al editar
+  const usr = adminUsrData.find(u => u.id === id);
+  if (!usr) return;
+  document.getElementById('usr-id').value     = usr.id;
+  document.getElementById('usr-nombre').value = usr.nombre;
+  document.getElementById('usr-email').value  = usr.email;
+  document.getElementById('usr-sede').value   = usr.sede_id || '';
+  document.getElementById('usr-rol').value    = usr.rol;
+  document.querySelectorAll('#form-usr .rol-chip').forEach(b => {
+    const r = b.getAttribute('onclick')?.match(/'(\w+)'/)?.[1];
+    b.classList.toggle('active', r === usr.rol);
+  });
+}
+
+function cancelarFormUsr() {
+  document.getElementById('form-usr')?.classList.add('hidden');
+}
+
+async function guardarUsuario() {
+  const id     = document.getElementById('usr-id').value;
+  const nombre = document.getElementById('usr-nombre').value.trim();
+  const email  = document.getElementById('usr-email').value.trim();
+  const pass   = document.getElementById('usr-password').value;
+  const sedeId = document.getElementById('usr-sede').value;
+  const rol    = document.getElementById('usr-rol').value;
+
+  if (!nombre || !email || !sedeId) { alert('Completa todos los campos.'); return; }
+
+  if (id) {
+    // Editar — solo actualiza tabla usuarios
+    const { error } = await db.from('usuarios').update({ nombre, rol, sede_id: sedeId }).eq('id', id);
+    if (error) { alert('Error: ' + error.message); return; }
+  } else {
+    // Crear — llama a Supabase Admin API a través de una Edge Function
+    // Por ahora usa SQL directo vía RPC para crear el auth user
+    if (!pass || pass.length < 6) { alert('La contraseña debe tener al menos 6 caracteres.'); return; }
+
+    // Crear usuario en auth usando signup (se confirma automáticamente con el trigger)
+    const { data: authData, error: authErr } = await db.auth.signUp({
+      email, password: pass,
+      options: { data: { nombre, rol } }
+    });
+    if (authErr) { alert('Error al crear usuario: ' + authErr.message); return; }
+
+    // Actualizar sede y rol en tabla usuarios (el trigger ya creó la fila)
+    if (authData?.user) {
+      await db.from('usuarios').update({ nombre, rol, sede_id: sedeId }).eq('id', authData.user.id);
+      // Confirmar email automáticamente
+      await supabaseAdmin('UPDATE auth.users SET email_confirmed_at = now() WHERE id = $1', [authData.user.id]);
+    }
+  }
+
+  cancelarFormUsr();
+  await cargarAdminUsr();
+  document.getElementById('admin-buscar-usr').value = '';
+}
+
+async function eliminarUsuario(id, nombre) {
+  if (!confirm(`¿Eliminar usuario ${nombre}? Esta acción no se puede deshacer.`)) return;
+  const { error } = await db.from('usuarios').delete().eq('id', id);
+  if (error) { alert('Error: ' + error.message); return; }
+  await cargarAdminUsr();
+}
+
+</script>
+<style>
+  @import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600&family=DM+Mono:wght@400;500&display=swap');
+
+  :root {
+    --bg: #f4f5f7;
+    --surface: #ffffff;
+    --surface2: #f0f1f5;
+    --border: #dde0e8;
+    --accent: #4264d0;
+    --accent2: #6c5ce7;
+    --success: #0d9e5c;
+    --warning: #c47a00;
+    --error: #c0392b;
+    --directivo: #8e44ad;
+    --text: #1a1d2e;
+    --text2: #5a5f7a;
+    --text3: #9ba0b8;
+    --radius: 14px;
+    --radius-sm: 8px;
+    --shadow: 0 1px 4px rgba(0,0,0,.08), 0 4px 16px rgba(0,0,0,.05);
+  }
+
+  * { box-sizing:border-box; margin:0; padding:0; -webkit-tap-highlight-color:transparent; }
+  body { font-family:'DM Sans',sans-serif; background:var(--bg); color:var(--text); min-height:100dvh; display:flex; flex-direction:column; overflow-x:hidden; }
+
+  /* ── LOGIN ── */
+  #login-screen { flex:1; display:flex; flex-direction:column; align-items:center; justify-content:center; padding:32px 24px; gap:28px; }
+  .logo-icon { width:72px; height:72px; border-radius:22px; display:flex; align-items:center; justify-content:center; margin:0 auto 12px; overflow:hidden; box-shadow:0 8px 24px rgba(66,100,208,.3); }
+  .logo-title { font-size:22px; font-weight:600; letter-spacing:-.3px; text-align:center; color:var(--text); }
+  .logo-sub { font-size:13px; color:var(--text2); margin-top:4px; text-align:center; }
+  .login-card { background:var(--surface); border:1px solid var(--border); border-radius:var(--radius); padding:28px 24px; width:100%; max-width:380px; display:flex; flex-direction:column; gap:16px; box-shadow:var(--shadow); }
+  .field-label { font-size:12px; font-weight:600; color:var(--text2); text-transform:uppercase; letter-spacing:.5px; margin-bottom:6px; }
+  .field-input { width:100%; background:var(--surface2); border:1.5px solid var(--border); border-radius:var(--radius-sm); padding:13px 14px; font-family:'DM Sans',sans-serif; font-size:15px; color:var(--text); outline:none; transition:border-color .2s; }
+  .field-input:focus { border-color:var(--accent); background:#fff; }
+  .field-input::placeholder { color:var(--text3); }
+  .error-msg { background:#fdf0ef; border:1px solid #f5c6c2; border-radius:var(--radius-sm); padding:10px 14px; font-size:13px; color:var(--error); display:none; }
+
+  /* ── BOTONES ── */
+  .btn { width:100%; padding:14px; border-radius:var(--radius-sm); border:none; font-family:'DM Sans',sans-serif; font-size:15px; font-weight:600; cursor:pointer; transition:all .15s; display:flex; align-items:center; justify-content:center; gap:8px; }
+  .btn:active { transform:scale(.98); opacity:.88; }
+  .btn-primary { background:linear-gradient(135deg,var(--accent),var(--accent2)); color:#fff; box-shadow:0 4px 12px rgba(66,100,208,.3); }
+  .btn-secondary { background:var(--surface2); color:var(--text); border:1.5px solid var(--border); }
+  .btn-success { background:linear-gradient(135deg,#0a8a50,var(--success)); color:#fff; }
+  .btn-danger { background:linear-gradient(135deg,#a93226,var(--error)); color:#fff; }
+  .btn-cam { padding:10px 18px; width:auto; font-size:13px; border-radius:20px; }
+  .btn-cam.on  { background:#eaf0ff; color:var(--accent); border:1.5px solid #c0d0f5; }
+  .btn-cam.off { background:#fdecea; color:var(--error); border:1.5px solid #f5c0bc; }
+
+  /* ── APP ── */
+  #app-screen { display:none; flex:1; flex-direction:column; }
+  .topbar { background:var(--surface); border-bottom:1px solid var(--border); padding:12px 20px; display:flex; align-items:center; justify-content:space-between; position:sticky; top:0; z-index:10; box-shadow:0 1px 4px rgba(0,0,0,.06); }
+  .topbar-left { display:flex; align-items:center; gap:10px; }
+  .topbar-avatar { width:34px; height:34px; border-radius:50%; display:flex; align-items:center; justify-content:center; font-size:14px; font-weight:700; color:#fff; }
+  .avatar-profesor  { background:linear-gradient(135deg,var(--accent),var(--accent2)); }
+  .avatar-directivo { background:linear-gradient(135deg,#7d3cac,var(--directivo)); }
+  .avatar-admin     { background:linear-gradient(135deg,#b7600a,#e67e22); }
+  .topbar-name { font-size:14px; font-weight:600; color:var(--text); }
+  .topbar-role { font-size:11px; color:var(--text2); }
+  .logout-btn { background:none; border:1.5px solid var(--border); border-radius:var(--radius-sm); padding:6px 12px; color:var(--text2); font-size:12px; font-family:'DM Sans',sans-serif; cursor:pointer; }
+  .content { flex:1; padding:16px; max-width:560px; margin:0 auto; width:100%; }
+
+  /* ── TABS ── */
+  .tabs { display:flex; gap:6px; background:var(--surface2); border:1px solid var(--border); border-radius:var(--radius-sm); padding:4px; margin-bottom:16px; }
+  .tab { flex:1; padding:9px 6px; border-radius:6px; border:none; background:none; font-family:'DM Sans',sans-serif; font-size:12px; font-weight:500; color:var(--text2); cursor:pointer; transition:all .2s; }
+  .tab.active { background:var(--surface); color:var(--accent); border:1px solid var(--border); font-weight:600; box-shadow:0 1px 3px rgba(0,0,0,.08); }
+  .tab-panel { display:none; }
+  .tab-panel.active { display:block; }
+
+  /* ── SCANNER ── */
+  .scanner-wrap { background:#000; border-radius:var(--radius); overflow:hidden; margin-bottom:12px; position:relative; min-height:240px; }
+  .scanner-wrap.apagado { background:var(--surface2); border:2px dashed var(--border); display:flex; align-items:center; justify-content:center; min-height:200px; border-radius:var(--radius); }
+  .scanner-apagado-txt { text-align:center; color:var(--text3); font-size:14px; }
+  #qr-reader { width:100% !important; border:none !important; }
+  #qr-reader video { border-radius:0 !important; }
+  #qr-reader__scan_region { background:transparent !important; }
+  #qr-reader__dashboard { display:none !important; }
+  .scanner-overlay { position:absolute; inset:0; pointer-events:none; display:flex; align-items:center; justify-content:center; }
+  .scanner-frame { width:180px; height:180px; position:relative; }
+  .scanner-frame::before,.scanner-frame::after,.sf-bl,.sf-br { content:''; position:absolute; width:28px; height:28px; border-color:#fff; border-style:solid; }
+  .scanner-frame::before { top:0; left:0; border-width:3px 0 0 3px; border-radius:4px 0 0 0; }
+  .scanner-frame::after  { top:0; right:0; border-width:3px 3px 0 0; border-radius:0 4px 0 0; }
+  .sf-bl { bottom:0; left:0; border-width:0 0 3px 3px; border-radius:0 0 0 4px; }
+  .sf-br { bottom:0; right:0; border-width:0 3px 3px 0; border-radius:0 0 4px 0; }
+  .scan-line { position:absolute; top:0; left:0; right:0; height:2px; background:linear-gradient(90deg,transparent,var(--accent),transparent); animation:scanline 2s ease-in-out infinite; }
+  @keyframes scanline { 0%{top:0;opacity:1} 90%{top:100%;opacity:1} 100%{top:100%;opacity:0} }
+
+  .cam-controls { display:flex; align-items:center; justify-content:space-between; margin-bottom:12px; }
+  .scanner-hint { font-size:13px; color:var(--text2); }
+
+  /* ── REGISTRO MANUAL ── */
+  .manual-panel { background:var(--surface); border:1.5px solid var(--border); border-radius:var(--radius); padding:16px; margin-bottom:12px; box-shadow:var(--shadow); }
+  .manual-title { font-size:13px; font-weight:600; color:var(--text2); margin-bottom:10px; text-transform:uppercase; letter-spacing:.4px; }
+  .manual-row { display:flex; gap:8px; }
+
+  /* ── RESULT ── */
+  .result-card { border-radius:var(--radius); overflow:hidden; margin-bottom:12px; animation:slideUp .3s ease; box-shadow:var(--shadow); }
+  @keyframes slideUp { from{transform:translateY(10px);opacity:0} to{transform:translateY(0);opacity:1} }
+  .result-header { padding:14px 16px; display:flex; align-items:center; gap:12px; }
+  .result-icon { width:38px; height:38px; border-radius:50%; display:flex; align-items:center; justify-content:center; font-size:17px; flex-shrink:0; }
+  .result-title { font-size:15px; font-weight:600; }
+  .result-sub { font-size:12px; opacity:.75; margin-top:2px; }
+  .result-card.success .result-header { background:#edfbf4; border-bottom:1px solid #b7ecd3; }
+  .result-card.success .result-icon   { background:#c5f0db; color:var(--success); }
+  .result-card.success .result-title  { color:var(--success); }
+  .result-card.warning .result-header { background:#fff8e6; border-bottom:1px solid #f5dfa0; }
+  .result-card.warning .result-icon   { background:#fdefc5; color:var(--warning); }
+  .result-card.warning .result-title  { color:var(--warning); }
+  .result-card.error .result-header { background:#fdecea; border-bottom:1px solid #f5c0bc; }
+  .result-card.error .result-icon   { background:#fad4d0; color:var(--error); }
+  .result-card.error .result-title  { color:var(--error); }
+  .result-body { background:var(--surface); border:1px solid var(--border); border-top:none; padding:14px 16px; display:flex; flex-direction:column; gap:10px; }
+  .info-row { display:flex; align-items:flex-start; gap:10px; }
+  .info-icon { font-size:16px; flex-shrink:0; margin-top:1px; }
+  .info-label { font-size:11px; color:var(--text2); margin-bottom:2px; }
+  .info-value { font-size:14px; font-weight:500; color:var(--text); }
+  .badge-modalidad { display:inline-block; background:#eaf0ff; color:var(--accent); border:1px solid #c0d0f5; border-radius:20px; padding:3px 10px; font-size:12px; margin-top:2px; }
+  .divider { height:1px; background:var(--border); }
+
+  /* ── LISTA ── */
+  .lista-header { display:flex; align-items:center; justify-content:space-between; margin-bottom:12px; flex-wrap:wrap; gap:8px; }
+  .lista-title { font-size:16px; font-weight:600; color:var(--text); }
+  .badge-count { background:var(--accent); color:#fff; border-radius:20px; padding:2px 10px; font-size:12px; font-weight:600; }
+  .lista-item { background:var(--surface); border:1px solid var(--border); border-radius:var(--radius-sm); padding:12px 14px; margin-bottom:8px; display:flex; align-items:center; gap:12px; box-shadow:0 1px 3px rgba(0,0,0,.05); }
+  .lista-num { width:28px; height:28px; background:var(--surface2); border-radius:50%; display:flex; align-items:center; justify-content:center; font-size:12px; font-weight:600; color:var(--text2); flex-shrink:0; }
+  .lista-nombre { font-size:14px; font-weight:500; color:var(--text); }
+  .lista-meta { font-size:12px; color:var(--text2); margin-top:2px; }
+  .lista-hora { font-family:'DM Mono',monospace; font-size:12px; color:var(--accent); margin-left:auto; flex-shrink:0; font-weight:500; }
+  .lista-sede { font-size:11px; background:var(--surface2); border:1px solid var(--border); border-radius:10px; padding:2px 8px; color:var(--text2); margin-left:6px; flex-shrink:0; }
+  .empty-state { text-align:center; padding:40px 20px; color:var(--text2); font-size:14px; }
+  .empty-icon { font-size:36px; margin-bottom:12px; }
+
+  /* ── BUSCADOR Y FILTROS LISTA ── */
+  .search-box { position:relative; margin-bottom:10px; }
+  .search-box input { padding-left:36px; }
+  .search-icon { position:absolute; left:12px; top:50%; transform:translateY(-50%); color:var(--text3); font-size:15px; pointer-events:none; }
+  .chips-row { display:flex; gap:6px; margin-bottom:10px; overflow-x:auto; padding-bottom:4px; -webkit-overflow-scrolling:touch; }
+  .chips-row::-webkit-scrollbar { height:3px; }
+  .chips-row::-webkit-scrollbar-thumb { background:var(--border); border-radius:4px; }
+  .chip { padding:5px 12px; border-radius:20px; border:1.5px solid var(--border); background:var(--surface); color:var(--text2); font-size:12px; font-family:'DM Sans',sans-serif; cursor:pointer; white-space:nowrap; transition:all .15s; flex-shrink:0; }
+  .chip.active { background:var(--accent); border-color:var(--accent); color:#fff; font-weight:600; }
+  .lista-asistio { color:var(--success); font-size:11px; font-weight:600; }
+  .lista-no-asistio { color:var(--text3); font-size:11px; }
+
+  /* ── DIRECTIVO ── */
+  .realtime-badge { display:flex; align-items:center; gap:6px; font-size:12px; color:var(--success); font-weight:500; }
+  .realtime-dot { width:7px; height:7px; background:var(--success); border-radius:50%; animation:pulse 1.5s ease-in-out infinite; }
+  @keyframes pulse { 0%,100%{opacity:1;transform:scale(1)} 50%{opacity:.4;transform:scale(.8)} }
+  .filtros { display:flex; gap:8px; margin-bottom:14px; flex-wrap:wrap; }
+  .filtro-btn { padding:5px 12px; border-radius:20px; border:1.5px solid var(--border); background:var(--surface); color:var(--text2); font-size:12px; font-family:'DM Sans',sans-serif; cursor:pointer; transition:all .15s; }
+  .filtro-btn.active { background:var(--accent); border-color:var(--accent); color:#fff; }
+  .stats-row { display:grid; grid-template-columns:1fr 1fr 1fr; gap:10px; margin-bottom:16px; }
+  .stat-card { background:var(--surface); border:1px solid var(--border); border-radius:var(--radius-sm); padding:14px 10px; text-align:center; box-shadow:var(--shadow); }
+  .stat-num { font-size:26px; font-weight:700; color:var(--accent); }
+  .stat-label { font-size:11px; color:var(--text2); margin-top:2px; }
+
+  /* ── MODAL ── */
+  .modal-bg { position:fixed; inset:0; background:rgba(0,0,0,.4); z-index:100; display:flex; align-items:flex-end; justify-content:center; animation:fadeIn .2s; }
+  @keyframes fadeIn { from{opacity:0} to{opacity:1} }
+  .modal { background:var(--surface); border-radius:var(--radius) var(--radius) 0 0; width:100%; max-width:480px; padding:20px; display:flex; flex-direction:column; gap:14px; max-height:90dvh; overflow-y:auto; }
+  .modal-title { font-size:17px; font-weight:600; color:var(--text); }
+  .modal-row { display:flex; gap:10px; }
+  .modal-actions { display:flex; gap:10px; }
+  .btn-sm { padding:10px; font-size:14px; border-radius:var(--radius-sm); }
+
+
+  /* ── ADMIN FLOTANTE ── */
+  .fab { position:fixed; bottom:24px; right:24px; width:52px; height:52px; border-radius:50%; background:linear-gradient(135deg,var(--accent),var(--accent2)); color:#fff; font-size:22px; border:none; cursor:pointer; box-shadow:0 4px 16px rgba(66,100,208,.4); z-index:50; display:flex; align-items:center; justify-content:center; transition:transform .2s; }
+  .fab:active { transform:scale(.93); }
+  .fab.hidden { display:none !important; }
+
+  .admin-panel { position:fixed; inset:0; z-index:200; display:flex; flex-direction:column; background:var(--bg); overflow:hidden; animation:slideInUp .25s ease; }
+  @keyframes slideInUp { from{transform:translateY(100%)} to{transform:translateY(0)} }
+  .admin-topbar { background:var(--surface); border-bottom:1px solid var(--border); padding:14px 18px; display:flex; align-items:center; gap:12px; box-shadow:0 1px 4px rgba(0,0,0,.06); }
+  .admin-back { background:none; border:1.5px solid var(--border); border-radius:var(--radius-sm); padding:6px 12px; font-size:13px; font-family:'DM Sans',sans-serif; color:var(--text2); cursor:pointer; }
+  .admin-title { font-size:16px; font-weight:600; color:var(--text); }
+  .admin-content { flex:1; overflow-y:auto; padding:16px; max-width:560px; margin:0 auto; width:100%; }
+
+  .admin-tabs { display:flex; gap:6px; background:var(--surface2); border:1px solid var(--border); border-radius:var(--radius-sm); padding:4px; margin-bottom:16px; }
+  .admin-tab { flex:1; padding:9px 6px; border-radius:6px; border:none; background:none; font-family:'DM Sans',sans-serif; font-size:13px; font-weight:500; color:var(--text2); cursor:pointer; transition:all .2s; }
+  .admin-tab.active { background:var(--surface); color:var(--accent); border:1px solid var(--border); font-weight:600; box-shadow:0 1px 3px rgba(0,0,0,.08); }
+  .admin-tab-panel { display:none; }
+  .admin-tab-panel.active { display:block; }
+
+  .search-admin { position:relative; margin-bottom:12px; }
+  .search-admin input { padding-left:36px; }
+  .search-admin .search-icon { position:absolute; left:12px; top:50%; transform:translateY(-50%); color:var(--text3); font-size:15px; pointer-events:none; }
+
+  .admin-item { background:var(--surface); border:1px solid var(--border); border-radius:var(--radius-sm); padding:12px 14px; margin-bottom:8px; display:flex; align-items:center; gap:10px; box-shadow:0 1px 3px rgba(0,0,0,.05); }
+  .admin-item-info { flex:1; min-width:0; }
+  .admin-item-nombre { font-size:14px; font-weight:500; color:var(--text); }
+  .admin-item-meta { font-size:12px; color:var(--text2); margin-top:2px; }
+  .admin-item-actions { display:flex; gap:6px; flex-shrink:0; }
+  .btn-icon { width:32px; height:32px; border-radius:var(--radius-sm); border:1.5px solid var(--border); background:var(--surface2); cursor:pointer; display:flex; align-items:center; justify-content:center; font-size:14px; transition:all .15s; }
+  .btn-icon:hover { border-color:var(--accent); }
+  .btn-icon.danger:hover { border-color:var(--error); background:#fdecea; }
+  .btn-icon.active-edit { border-color:var(--accent); background:#eaf0ff; }
+
+  .form-section { background:var(--surface); border:1px solid var(--border); border-radius:var(--radius); padding:16px; margin-bottom:16px; box-shadow:var(--shadow); }
+  .form-section-title { font-size:13px; font-weight:600; color:var(--text2); text-transform:uppercase; letter-spacing:.4px; margin-bottom:14px; }
+  .form-grid { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
+  .form-full { grid-column:1/-1; }
+  .form-field { display:flex; flex-direction:column; gap:5px; }
+  .rol-chips { display:flex; gap:8px; flex-wrap:wrap; }
+  .rol-chip { padding:8px 14px; border-radius:20px; border:1.5px solid var(--border); background:var(--surface2); color:var(--text2); font-size:13px; font-family:'DM Sans',sans-serif; cursor:pointer; transition:all .15s; }
+  .rol-chip.active { border-color:var(--accent); background:#eaf0ff; color:var(--accent); font-weight:600; }
+  .modal-tag { display:inline-block; padding:3px 10px; border-radius:20px; font-size:11px; font-weight:600; }
+  .tag-admin { background:#fff3e6; color:#c47a00; border:1px solid #f5dfa0; }
+  .tag-profesor { background:#eaf0ff; color:var(--accent); border:1px solid #c0d0f5; }
+  .tag-directivo { background:#f3e8ff; color:#7c3aed; border:1px solid #d8b4fe; }
+
+  .spinner { width:20px; height:20px; border:2px solid rgba(66,100,208,.2); border-top-color:var(--accent); border-radius:50%; animation:spin .6s linear infinite; display:inline-block; }
+  @keyframes spin { to{transform:rotate(360deg)} }
+  .hidden { display:none !important; }
+  select.field-input { appearance:none; }
+</style>
+</head>
+<body>
+
+<!-- LOGIN -->
+<div id="login-screen">
+  <div>
+    <div class="logo-icon"><img src="https://play-lh.googleusercontent.com/pXFWipKGJaN4Jy3r3u_fly2qn7qEcNEPmg8GgLREB2BCrup_hqMFQAqygDrjLHCmKOs" style="width:100%;height:100%;object-fit:cover"></div>
+    <div class="logo-title">Registro Escolar</div>
+    <div class="logo-sub">Control de asistencia diaria</div>
+  </div>
+  <div class="login-card">
+    <div>
+      <div class="field-label">Correo electrónico</div>
+      <input class="field-input" type="email" id="email" placeholder="usuario@innovaschools.edu.pe" autocomplete="email">
+    </div>
+    <div>
+      <div class="field-label">Contraseña</div>
+      <input class="field-input" type="password" id="password" placeholder="••••••••" autocomplete="current-password">
+    </div>
+    <div class="error-msg" id="login-error"></div>
+    <button class="btn btn-primary" id="login-btn" onclick="login()">Ingresar</button>
+  </div>
+</div>
+
+<!-- APP -->
+<div id="app-screen">
+  <div class="topbar">
+    <div class="topbar-left">
+      <div class="topbar-avatar" id="user-avatar">U</div>
+      <div>
+        <div class="topbar-name" id="user-name">Usuario</div>
+        <div class="topbar-role" id="user-role">Cargando...</div>
+      </div>
+    </div>
+    <button class="logout-btn" onclick="logout()">Salir</button>
+  </div>
+  <div class="content" id="main-content"></div>
+</div>
+
+<!-- MODAL REGISTRO MANUAL -->
+<div class="modal-bg hidden" id="modal-manual">
+  <div class="modal">
+    <div class="modal-title">✏️ Registro manual</div>
+    <div>
+      <div class="field-label">Buscar por DNI o nombre</div>
+      <div class="manual-row">
+        <input class="field-input" id="manual-buscar" placeholder="Ingresa DNI o apellidos..." oninput="buscarEstudiante(this.value)" style="flex:1">
+      </div>
+    </div>
+    <div id="manual-resultados" style="max-height:260px;overflow-y:auto;display:flex;flex-direction:column;gap:6px"></div>
+    <div class="modal-actions">
+      <button class="btn btn-secondary btn-sm" style="width:auto;flex:1" onclick="cerrarModalManual()">Cancelar</button>
+    </div>
+  </div>
+</div>
+
+<script>
+// ══ CONFIGURACIÓN ═══════════════════════════════════════════
+const SUPABASE_URL = 'https://hennltwjstseuibuopva.supabase.co';
+const SUPABASE_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Imhlbm5sdHdqc3RzZXVpYnVvcHZhIiwicm9sZSI6ImFub24iLCJpYXQiOjE3Nzk2NTk0NzIsImV4cCI6MjA5NTIzNTQ3Mn0.-8xX2k3ALSnHVjBbDdVcF-MR4B6r1S_YeC2fUVfnWE8';
+const { createClient } = supabase;
+const db = createClient(SUPABASE_URL, SUPABASE_KEY);
+
+const MODALIDAD = {
+  permiso_solo:       'Permiso para movilizarse solo',
+  movilidad_escolar:  'Movilidad escolar particular',
+  persona_autorizada: 'Persona mayor autorizada',
+};
+
+let scanner = null;
+let camaraEncendida = false;
+let escaneando = true;
+let usuarioActual = null;
+let realtimeChannel = null;
+let listaData = [];
+let filtroSede = 'todas';
+let busquedaTimer = null;
+
+// ══ AUTH ════════════════════════════════════════════════════
+async function login() {
+  const email = document.getElementById('email').value.trim();
+  const pass  = document.getElementById('password').value;
+  const btn   = document.getElementById('login-btn');
+  const err   = document.getElementById('login-error');
+  if (!email || !pass) { mostrarError('Completa todos los campos.'); return; }
+  btn.innerHTML = '<span class="spinner"></span>'; btn.disabled = true;
+  err.style.display = 'none';
+  const { data, error } = await db.auth.signInWithPassword({ email, password: pass });
+  if (error) { mostrarError('Correo o contraseña incorrectos.'); btn.innerHTML = 'Ingresar'; btn.disabled = false; return; }
+  await cargarUsuario(data.user);
+  mostrarApp();
+}
+
+function mostrarError(msg) { const el = document.getElementById('login-error'); el.textContent = msg; el.style.display = 'block'; }
+
+async function cargarUsuario(user) {
+  const { data } = await db.from('usuarios').select('nombre, rol, sede_id, sedes(nombre)').eq('id', user.id).single();
+  usuarioActual = { ...user, ...data };
+  const nombre = data?.nombre || user.email;
+  const rol    = data?.rol || 'profesor';
+  document.getElementById('user-name').textContent = nombre;
+  document.getElementById('user-avatar').textContent = nombre.charAt(0).toUpperCase();
+  document.getElementById('user-avatar').className = `topbar-avatar avatar-${rol}`;
+  document.getElementById('user-role').textContent =
+    rol === 'admin'     ? '⚙️ Administrador' :
+    rol === 'directivo' ? '👑 Directivo' :
+    `Profesor · ${data?.sedes?.nombre || 'Sin sede'}`;
+}
+
+async function logout() {
+  await db.auth.signOut();
+  if (realtimeChannel) db.removeChannel(realtimeChannel);
+  detenerScanner();
+  document.getElementById('app-screen').style.display = 'none';
+  document.getElementById('login-screen').style.display = 'flex';
+  document.getElementById('login-btn').innerHTML = 'Ingresar';
+  document.getElementById('login-btn').disabled = false;
+}
+
+function mostrarApp() {
+  document.getElementById('login-screen').style.display = 'none';
+  document.getElementById('app-screen').style.display = 'flex';
+  const rol = usuarioActual?.rol;
+  if (rol === 'directivo') renderDirectivo();
+  else renderProfesor();
+  mostrarFabAdmin();
+}
+
+db.auth.getSession().then(({ data: { session } }) => {
+  if (session) cargarUsuario(session.user).then(() => mostrarApp());
+});
+
+// ══ VISTA PROFESOR / ADMIN ═══════════════════════════════════
+function renderProfesor() {
+  document.getElementById('main-content').innerHTML = `
+    <div class="tabs">
+      <button class="tab active" onclick="switchTab('scanner')">📷 Escanear</button>
+      <button class="tab" onclick="switchTab('lista')">📋 Lista</button>
+      <button class="tab" onclick="switchTab('tardanzas')">⏰ Tardanzas</button>
+    </div>
+
+    <div class="tab-panel active" id="tab-scanner">
+      <div class="cam-controls">
+        <span class="scanner-hint">Código QR del carnet</span>
+        <button class="btn btn-cam on" id="btn-cam" onclick="toggleCamara()">📷 Encender cámara</button>
+      </div>
+
+      <div id="scanner-area">
+        <div class="scanner-wrap apagado" id="scanner-wrap">
+          <div class="scanner-apagado-txt">
+            <div style="font-size:36px;margin-bottom:8px">📷</div>
+            Cámara apagada<br>
+            <span style="font-size:12px">Toca "Encender cámara" para escanear</span>
+          </div>
+        </div>
+      </div>
+
+      <button class="btn btn-secondary" style="margin-bottom:12px" onclick="abrirModalManual()">
+        ✏️ Registrar manualmente por DNI
+      </button>
+
+      <div id="result-container"></div>
+      <button class="btn btn-primary hidden" id="btn-siguiente" onclick="siguienteEscaneo()">▶ Escanear siguiente</button>
+    </div>
+
+    <div class="tab-panel" id="tab-lista">
+      <div class="lista-header">
+        <div class="lista-title">Lista del día</div>
+        <div class="badge-count" id="count-badge">0</div>
+      </div>
+
+      <!-- Escaneados hoy (vista rápida) -->
+      <div id="lista-rapida-wrap">
+        <div style="font-size:12px;font-weight:600;color:var(--text2);text-transform:uppercase;letter-spacing:.4px;margin-bottom:8px">✅ Escaneados hoy</div>
+        <div id="lista-rapida"></div>
+        <div style="height:1px;background:var(--border);margin:14px 0"></div>
+      </div>
+
+      <!-- Filtro por grado -->
+      <div style="font-size:12px;font-weight:600;color:var(--text2);text-transform:uppercase;letter-spacing:.4px;margin-bottom:8px">🎓 Buscar por grado</div>
+      <div class="chips-row" id="chips-grado"><button class="chip active" onclick="seleccionarGrado('todos',this)">Todos</button></div>
+
+      <!-- Filtro sección -->
+      <div id="seccion-wrap" style="display:none">
+        <div style="font-size:12px;font-weight:600;color:var(--text2);text-transform:uppercase;letter-spacing:.4px;margin:12px 0 8px">📋 Sección</div>
+        <div class="chips-row" id="chips-seccion"></div>
+      </div>
+
+      <!-- Buscador -->
+      <div id="buscador-wrap" style="display:none;margin-top:10px">
+        <div class="search-box">
+          <span class="search-icon">🔍</span>
+          <input class="field-input" id="lista-buscar" placeholder="Buscar por nombre o DNI..." oninput="filtrarLista()">
+        </div>
+      </div>
+
+      <!-- Filtros asistencia + contador -->
+      <div style="display:flex;align-items:center;justify-content:space-between;margin:10px 0 8px;flex-wrap:wrap;gap:8px">
+        <div style="font-size:13px;color:var(--text2)" id="lista-subtitle"></div>
+        <div style="display:flex;gap:6px">
+          <button class="chip" id="filtro-todos-btn" onclick="filtrarAsistencia('todos')" style="display:none">Todos</button>
+          <button class="chip" id="filtro-si-btn" onclick="filtrarAsistencia('si')" style="display:none">✅ Sí</button>
+          <button class="chip active" id="filtro-no-btn" onclick="filtrarAsistencia('no')" style="display:none">⏳ No</button>
+        </div>
+      </div>
+
+      <div id="lista-container"></div>
+    </div>
+
+    <!-- TAB TARDANZAS -->
+    <div class="tab-panel" id="tab-tardanzas">
+      <div class="lista-header">
+        <div class="lista-title">⏰ Tardanzas hoy</div>
+        <div class="badge-count" id="count-tardanzas" style="background:var(--error)">0</div>
+      </div>
+      <div class="chips-row" id="chips-grado-tard">
+        <button class="chip active" onclick="seleccionarGradoTard('todos',this)">Todos</button>
+      </div>
+      <div id="seccion-tard-wrap" style="display:none">
+        <div style="font-size:12px;font-weight:600;color:var(--text2);margin:10px 0 6px">Sección</div>
+        <div class="chips-row" id="chips-seccion-tard"></div>
+      </div>
+      <div style="font-size:13px;color:var(--text2);margin:10px 0 8px" id="tard-subtitle"></div>
+      <div id="tard-container"><div class="empty-state"><div class="empty-icon">⏰</div>Cargando...</div></div>
+    </div>`;
+  cargarLista();
+  cargarTardanzas();
+}
+
+function switchTab(tab) {
+  document.querySelectorAll('.tab').forEach((t,i) => {
+    t.classList.toggle('active',
+      (i===0 && tab==='scanner') ||
+      (i===1 && tab==='lista') ||
+      (i===2 && tab==='tardanzas')
+    );
+  });
+  document.getElementById('tab-scanner').classList.toggle('active', tab==='scanner');
+  document.getElementById('tab-lista').classList.toggle('active', tab==='lista');
+  document.getElementById('tab-tardanzas').classList.toggle('active', tab==='tardanzas');
+  if (tab === 'lista') cargarLista();
+  if (tab === 'tardanzas') cargarTardanzas();
+  if (tab !== 'scanner') { detenerScanner(); camaraEncendida = false; actualizarBtnCam(); }
+}
+
+// ── Cámara encender/apagar ──────────────────────────────────
+function toggleCamara() {
+  if (camaraEncendida) {
+    detenerScanner();
+    camaraEncendida = false;
+    const wrap = document.getElementById('scanner-wrap');
+    wrap.className = 'scanner-wrap apagado';
+    wrap.innerHTML = `<div class="scanner-apagado-txt"><div style="font-size:36px;margin-bottom:8px">📷</div>Cámara apagada<br><span style="font-size:12px">Toca "Encender cámara" para escanear</span></div>`;
+  } else {
+    camaraEncendida = true;
+    escaneando = true;
+    const wrap = document.getElementById('scanner-wrap');
+    wrap.className = 'scanner-wrap';
+    wrap.innerHTML = `<div id="qr-reader"></div><div class="scanner-overlay"><div class="scanner-frame"><div class="scan-line"></div><div class="sf-bl"></div><div class="sf-br"></div></div></div>`;
+    iniciarScanner();
+  }
+  actualizarBtnCam();
+}
+
+function actualizarBtnCam() {
+  const btn = document.getElementById('btn-cam');
+  if (!btn) return;
+  if (camaraEncendida) { btn.className = 'btn btn-cam off'; btn.textContent = '⏹ Apagar cámara'; }
+  else                 { btn.className = 'btn btn-cam on';  btn.textContent = '📷 Encender cámara'; }
+}
+
+// ── Scanner QR ──────────────────────────────────────────────
+function iniciarScanner() {
+  if (scanner) return;
+  scanner = new Html5Qrcode('qr-reader');
+  scanner.start(
+    { facingMode: 'environment' },
+    { fps: 10, qrbox: { width: 220, height: 220 } },
+    onQRDetectado, () => {}
+  ).catch(() => {
+    const wrap = document.getElementById('scanner-wrap');
+    if (wrap) { wrap.className = 'scanner-wrap apagado'; wrap.innerHTML = '<p style="padding:24px;text-align:center;color:var(--text2);font-size:14px">⚠️ No se pudo acceder a la cámara.</p>'; }
+    camaraEncendida = false; actualizarBtnCam();
+  });
+}
+
+function detenerScanner() {
+  if (scanner) { scanner.stop().catch(()=>{}).finally(() => { scanner = null; }); }
+}
+
+async function onQRDetectado(codigo) {
+  if (!escaneando) return;
+  escaneando = false;
+  mostrarResultado('cargando');
+  await registrarAsistencia({ qr_codigo: codigo });
+}
+
+function siguienteEscaneo() {
+  escaneando = true;
+  document.getElementById('result-container').innerHTML = '';
+  document.getElementById('btn-siguiente').classList.add('hidden');
+}
+
+// ── Registro manual ─────────────────────────────────────────
+function abrirModalManual() {
+  document.getElementById('modal-manual').classList.remove('hidden');
+  document.getElementById('manual-buscar').value = '';
+  document.getElementById('manual-resultados').innerHTML = '';
+  setTimeout(() => document.getElementById('manual-buscar').focus(), 100);
+}
+
+function cerrarModalManual() {
+  document.getElementById('modal-manual').classList.add('hidden');
+}
+
+async function buscarEstudiante(q) {
+  clearTimeout(busquedaTimer);
+  const c = document.getElementById('manual-resultados');
+  if (q.length < 2) { c.innerHTML = ''; return; }
+  busquedaTimer = setTimeout(async () => {
+    c.innerHTML = `<div style="text-align:center;padding:16px"><span class="spinner"></span></div>`;
+    const { data } = await db.from('estudiantes')
+      .select(`id, nombres, apellidos, documento, tiene_modalidad, tipo_modalidad, secciones(nombre, grados(nombre))`)
+      .or(`documento.ilike.%${q}%,apellidos.ilike.%${q}%,nombres.ilike.%${q}%`)
+      .limit(8);
+
+    if (!data || !data.length) { c.innerHTML = `<div style="text-align:center;padding:16px;color:var(--text2);font-size:13px">Sin resultados</div>`; return; }
+
+    c.innerHTML = data.map(est => `
+      <div onclick="seleccionarManual('${est.id}')" style="background:var(--surface2);border:1px solid var(--border);border-radius:8px;padding:12px;cursor:pointer;transition:all .15s" onmouseover="this.style.borderColor='var(--accent)'" onmouseout="this.style.borderColor='var(--border)'">
+        <div style="font-size:14px;font-weight:500">${est.apellidos}, ${est.nombres}</div>
+        <div style="font-size:12px;color:var(--text2);margin-top:2px">DNI: ${est.documento} · ${est.secciones?.grados?.nombre||'—'} ${est.secciones?.nombre||'—'}</div>
+      </div>`).join('');
+  }, 350);
+}
+
+async function seleccionarManual(id) {
+  cerrarModalManual();
+  mostrarResultado('cargando');
+  const { data: est } = await db.from('estudiantes')
+    .select(`id, nombres, apellidos, documento, tiene_modalidad, tipo_modalidad, secciones(nombre, grados(nombre))`)
+    .eq('id', id).single();
+  if (!est) { mostrarResultado('error', null, 'No se encontró el estudiante'); return; }
+  await registrarAsistencia({ id_directo: est });
+}
+
+// ── Lógica de registro (compartida QR y manual) ─────────────
+async function registrarAsistencia({ qr_codigo, id_directo }) {
+  try {
+    let est = id_directo;
+    if (!est) {
+      const { data, error } = await db.from('estudiantes')
+        .select(`id, nombres, apellidos, documento, tiene_modalidad, tipo_modalidad, secciones(nombre, grados(nombre))`)
+        .eq('qr_codigo', qr_codigo).single();
+      if (error || !data) { mostrarResultado('no_encontrado', null, qr_codigo); return; }
+      est = data;
+    }
+
+    const hoy = new Date().toISOString().split('T')[0];
+    const { data: yaReg } = await db.from('asistencia').select('hora_entrada').eq('estudiante_id', est.id).eq('fecha', hoy).maybeSingle();
+    if (yaReg) { mostrarResultado('ya_registrado', est, null, yaReg.hora_entrada); reproducirSonido('advertencia'); return; }
+
+    const hora = new Date().toLocaleTimeString('en-GB', { hour:'2-digit', minute:'2-digit', second:'2-digit', hour12:false });
+    const esTardanza = calcularTardanza(hora, est);
+    const { error: errIns } = await db.from('asistencia').insert({
+      estudiante_id: est.id, registrado_por: usuarioActual.id,
+      fecha: hoy, hora_entrada: hora, metodo: id_directo ? 'manual' : 'qr',
+      tardanza: esTardanza,
+    });
+    if (errIns) throw errIns;
+    mostrarResultado('exito', est, hora);
+    if (navigator.vibrate) navigator.vibrate(80);
+    reproducirSonido('exito');
+    // Actualizar lista rápida si está visible
+    asistenciaHoy.unshift({ estudiante_id: est.id, hora_entrada: hora });
+    if (document.getElementById('lista-rapida')) renderListaRapida();
+  } catch(e) { mostrarResultado('error', null, e?.message); }
+}
+
+// ── Resultados ──────────────────────────────────────────────
+function mostrarResultado(tipo, est, extra, hora) {
+  const c   = document.getElementById('result-container');
+  const btn = document.getElementById('btn-siguiente');
+  if (!c) return;
+  if (tipo === 'cargando') {
+    c.innerHTML = `<div style="text-align:center;padding:24px;color:var(--text2)"><span class="spinner"></span><p style="margin-top:12px;font-size:14px">Verificando...</p></div>`;
+    return;
+  }
+  const grado  = est?.secciones?.grados?.nombre || '—';
+  const seccion= est?.secciones?.nombre || '—';
+  const nombre = est ? `${est.apellidos}, ${est.nombres}` : '—';
+  let html = '';
+
+  if (tipo === 'exito') {
+    const esTarde = calcularTardanza(extra, est);
+    const colorCard = esTarde ? 'warning' : 'success';
+    const iconoCard = esTarde ? '!' : '✓';
+    const tituloCard = esTarde ? '⏰ Tardanza registrada' : 'Asistencia registrada';
+    html = `<div class="result-card ${colorCard}">
+      <div class="result-header"><div class="result-icon">${iconoCard}</div>
+        <div><div class="result-title">${tituloCard}</div>
+        <div class="result-sub">${new Date().toLocaleDateString('es-PE',{weekday:'long',day:'numeric',month:'long'})}</div></div></div>
+      <div class="result-body">
+        ${fila('👤','Estudiante',nombre)}<div class="divider"></div>
+        ${fila('📚','Grado y sección',`${grado} — Sección ${seccion}`)}
+        ${fila('🕐','Hora de entrada',extra)}
+        ${est.tiene_modalidad
+          ? `<div class="info-row"><div class="info-icon">🚌</div><div><div class="info-label">Modalidad</div><div class="badge-modalidad">${MODALIDAD[est.tipo_modalidad]||est.tipo_modalidad}</div></div></div>`
+          : fila('🚶','Modalidad','Sin modalidad de transporte')}
+      </div></div>`;
+    btn?.classList.remove('hidden');
+  } else if (tipo === 'ya_registrado') {
+    html = `<div class="result-card warning">
+      <div class="result-header"><div class="result-icon">!</div>
+        <div><div class="result-title">Ya registrado hoy</div><div class="result-sub">Ingresó a las ${hora}</div></div></div>
+      <div class="result-body">
+        ${fila('👤','Estudiante',nombre)}
+        ${fila('📚','Grado y sección',`${grado} — Sección ${seccion}`)}
+        ${fila('🕐','Hora de entrada',hora)}
+      </div></div>`;
+    btn?.classList.remove('hidden');
+  } else if (tipo === 'no_encontrado') {
+    html = `<div class="result-card error">
+      <div class="result-header"><div class="result-icon">✕</div>
+        <div><div class="result-title">No encontrado</div><div class="result-sub">Código: ${extra}</div></div></div>
+      <div class="result-body"><p style="font-size:13px;color:var(--text2)">QR no corresponde a ningún estudiante registrado.</p></div></div>`;
+    btn?.classList.remove('hidden');
+  } else {
+    html = `<div class="result-card error">
+      <div class="result-header"><div class="result-icon">✕</div>
+        <div><div class="result-title">Error</div><div class="result-sub">${extra||'Intenta de nuevo'}</div></div></div></div>`;
+    btn?.classList.remove('hidden');
+  }
+  c.innerHTML = html;
+}
+
+function fila(icon, label, value) {
+  return `<div class="info-row"><div class="info-icon">${icon}</div><div><div class="info-label">${label}</div><div class="info-value">${value}</div></div></div>`;
+}
+
+// ══ LISTA PROFESOR ═══════════════════════════════════════════
+let todosEstudiantes = [];      // todos los estudiantes
+let asistenciaHoy = [];         // ids que asistieron hoy + hora
+let gradoSeleccionado = 'todos';
+let seccionSeleccionada = 'todas';
+let filtroAsist = 'no';         // 'todos' | 'si' | 'no'
+
+async function cargarLista() {
+  const hoy = new Date().toISOString().split('T')[0];
+
+  const [{ data: ests }, { data: asist }] = await Promise.all([
+    db.from('estudiantes')
+      .select('id, apellidos, nombres, documento, secciones(id, nombre, grados(id, nombre)), sede_id')
+      .order('apellidos'),
+    db.from('asistencia')
+      .select('estudiante_id, hora_entrada')
+      .eq('fecha', hoy)
+      .order('hora_entrada', { ascending: false }),
+  ]);
+
+  todosEstudiantes = ests || [];
+  asistenciaHoy    = asist || [];
+
+  // Vista rápida: escaneados hoy
+  if (document.getElementById('lista-rapida')) renderListaRapida();
+
+  // Chips de grados
+  const gradosMap = {};
+  todosEstudiantes.forEach(e => {
+    const g = e.secciones?.grados;
+    if (g && !gradosMap[g.id]) gradosMap[g.id] = g.nombre;
+  });
+  const gradosOrdenados = Object.entries(gradosMap).sort((a,b) => a[1].localeCompare(b[1],'es',{numeric:true}));
+
+  const chipsGrado = document.getElementById('chips-grado');
+  if (chipsGrado) {
+    chipsGrado.innerHTML = `<button class="chip active" onclick="seleccionarGrado('todos',this)">Todos</button>` +
+      gradosOrdenados.map(([id,nom]) =>
+        `<button class="chip" onclick="seleccionarGrado('${id}',this)">${nom}</button>`
+      ).join('');
+  }
+
+  gradoSeleccionado   = 'todos';
+  seccionSeleccionada = 'todas';
+  filtroAsist         = 'no';
+  ocultarFiltrosExtra();
+}
+
+function renderListaRapida() {
+  const c   = document.getElementById('lista-rapida');
+  const cnt = document.getElementById('count-badge');
+  if (!c) return;
+  cnt.textContent = asistenciaHoy.length;
+
+  if (!asistenciaHoy.length) {
+    c.innerHTML = '<div style="font-size:13px;color:var(--text3);padding:8px 0">Aún no hay registros hoy</div>';
+    return;
+  }
+
+  // Mapa para lookup rápido
+  const asistMap = {};
+  asistenciaHoy.forEach(a => asistMap[a.estudiante_id] = a.hora_entrada);
+
+  // Mostrar hasta 5 últimos con botón "ver todos"
+  const ids = asistenciaHoy.map(a => a.estudiante_id);
+  const estMap = {};
+  todosEstudiantes.forEach(e => { if (ids.includes(e.id)) estMap[e.id] = e; });
+
+  const items = asistenciaHoy.slice(0,50).map((a,i) => {
+    const e = estMap[a.estudiante_id];
+    if (!e) return '';
+    return `<div class="lista-item" style="padding:10px 12px">
+      <div class="lista-num" style="background:#e8f5e9;color:var(--success)">${i+1}</div>
+      <div style="flex:1;min-width:0">
+        <div class="lista-nombre" style="font-size:13px">${e.apellidos}, ${e.nombres}</div>
+        <div class="lista-meta">${e.secciones?.grados?.nombre||'—'} · Sec. ${e.secciones?.nombre||'—'}</div>
+      </div>
+      <div class="lista-asistio">✅ ${a.hora_entrada?.slice(0,5)||''}</div>
+    </div>`;
+  }).join('');
+
+  c.innerHTML = items;
+}
+
+function ocultarFiltrosExtra() {
+  const sw = document.getElementById('seccion-wrap');
+  const bw = document.getElementById('buscador-wrap');
+  if (sw) sw.style.display = 'none';
+  if (bw) bw.style.display = 'none';
+  ['filtro-todos-btn','filtro-si-btn','filtro-no-btn'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.style.display = 'none';
+  });
+  const sub = document.getElementById('lista-subtitle');
+  if (sub) sub.textContent = '';
+  document.getElementById('lista-container').innerHTML = '';
+}
+
+function seleccionarGrado(gradoId, btn) {
+  gradoSeleccionado   = gradoId;
+  seccionSeleccionada = 'todas';
+  filtroAsist         = 'no';
+  document.querySelectorAll('#chips-grado .chip').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active');
+
+  if (gradoId === 'todos') { ocultarFiltrosExtra(); return; }
+
+  // Secciones del grado
+  const seccionesMap = {};
+  todosEstudiantes
+    .filter(e => e.secciones?.grados?.id === gradoId)
+    .forEach(e => {
+      const s = e.secciones;
+      if (s && !seccionesMap[s.id]) seccionesMap[s.id] = s.nombre;
+    });
+  const secOrdenadas = Object.entries(seccionesMap).sort((a,b) => a[1].localeCompare(b[1]));
+
+  const chipsSec = document.getElementById('chips-seccion');
+  if (chipsSec) {
+    chipsSec.innerHTML = `<button class="chip active" onclick="seleccionarSeccion('todas',this)">Todas</button>` +
+      secOrdenadas.map(([id,nom]) =>
+        `<button class="chip" onclick="seleccionarSeccion('${id}',this)">Sección ${nom}</button>`
+      ).join('');
+  }
+
+  document.getElementById('seccion-wrap').style.display  = 'block';
+  document.getElementById('buscador-wrap').style.display = 'block';
+  const lb = document.getElementById('lista-buscar');
+  if (lb) lb.value = '';
+
+  ['filtro-todos-btn','filtro-si-btn','filtro-no-btn'].forEach(id => {
+    document.getElementById(id).style.display = 'inline-flex';
+  });
+  document.querySelectorAll('#filtro-todos-btn,#filtro-si-btn,#filtro-no-btn').forEach(b => b.classList.remove('active'));
+  document.getElementById('filtro-no-btn').classList.add('active');
+
+  renderLista();
+}
+
+function seleccionarSeccion(secId, btn) {
+  seccionSeleccionada = secId;
+  document.querySelectorAll('#chips-seccion .chip').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active');
+  const lb = document.getElementById('lista-buscar');
+  if (lb) lb.value = '';
+  renderLista();
+}
+
+function filtrarAsistencia(tipo) {
+  filtroAsist = tipo;
+  document.querySelectorAll('#filtro-todos-btn,#filtro-si-btn,#filtro-no-btn').forEach(b => b.classList.remove('active'));
+  document.getElementById(`filtro-${tipo}-btn`).classList.add('active');
+  renderLista();
+}
+
+function filtrarLista() { renderLista(); }
+
+function renderLista() {
+  const c   = document.getElementById('lista-container');
+  const sub = document.getElementById('lista-subtitle');
+  if (!c || gradoSeleccionado === 'todos') return;
+
+  const q = (document.getElementById('lista-buscar')?.value || '').toLowerCase().trim();
+  const asistMap = {};
+  asistenciaHoy.forEach(a => asistMap[a.estudiante_id] = a.hora_entrada);
+
+  let datos = todosEstudiantes.filter(e => e.secciones?.grados?.id === gradoSeleccionado);
+  if (seccionSeleccionada !== 'todas') datos = datos.filter(e => e.secciones?.id === seccionSeleccionada);
+
+  const total      = datos.length;
+  const asistieron = datos.filter(e => asistMap[e.id]).length;
+  if (sub) sub.textContent = `${asistieron} de ${total} asistieron hoy`;
+
+  if (filtroAsist === 'si') datos = datos.filter(e =>  asistMap[e.id]);
+  if (filtroAsist === 'no') datos = datos.filter(e => !asistMap[e.id]);
+  if (q) datos = datos.filter(e =>
+    (e.apellidos+' '+e.nombres).toLowerCase().includes(q) ||
+    (e.documento||'').includes(q)
+  );
+
+  document.getElementById('count-badge').textContent = datos.length;
+
+  if (!datos.length) {
+    c.innerHTML = `<div class="empty-state"><div class="empty-icon">${filtroAsist==='si'?'✅':'⏳'}</div>${filtroAsist==='no'?'Todos han asistido 🎉':'Sin resultados'}</div>`;
+    return;
+  }
+
+  c.innerHTML = datos.map((e,i) => {
+    const asistio = !!asistMap[e.id];
+    const hora    = asistMap[e.id]?.slice(0,5) || '';
+    return `<div class="lista-item">
+      <div class="lista-num">${i+1}</div>
+      <div style="flex:1;min-width:0">
+        <div class="lista-nombre">${e.apellidos}, ${e.nombres}</div>
+        <div class="lista-meta">DNI: ${e.documento}</div>
+      </div>
+      <div style="text-align:right;flex-shrink:0">
+        ${asistio
+          ? `<div class="lista-asistio">✅ ${hora}</div>`
+          : `<div class="lista-no-asistio">⏳ Pendiente</div>`}
+      </div>
+    </div>`;
+  }).join('');
+}
+
+
+// ══ VISTA DIRECTIVO ══════════════════════════════════════════
+async function renderDirectivo() {
+  document.getElementById('main-content').innerHTML = `
+    <div class="tabs">
+      <button class="tab active" onclick="switchTabDir('monitor')">📡 Monitor</button>
+      <button class="tab" onclick="switchTabDir('scanner')">📷 Escanear</button>
+    </div>
+    <div class="tab-panel active" id="tab-monitor">
+      <div class="stats-row">
+        <div class="stat-card"><div class="stat-num" id="stat-total">—</div><div class="stat-label">Total hoy</div></div>
+        <div class="stat-card"><div class="stat-num" id="stat-ultima">—</div><div class="stat-label">Última hora</div></div>
+        <div class="stat-card"><div class="stat-num" id="stat-sedes">—</div><div class="stat-label">Sedes</div></div>
+      </div>
+      <div class="lista-header">
+        <div style="display:flex;align-items:center;gap:10px">
+          <div class="lista-title">En tiempo real</div>
+          <div class="realtime-badge"><div class="realtime-dot"></div>EN VIVO</div>
+        </div>
+        <div class="badge-count" id="dir-count">0</div>
+      </div>
+      <div class="filtros" id="filtros-sede"><button class="filtro-btn active" onclick="filtrarSede('todas',this)">Todas</button></div>
+      <div id="dir-lista"><div class="empty-state"><div class="empty-icon">📡</div>Conectando...</div></div>
+    </div>
+    <div class="tab-panel" id="tab-dir-scanner">
+      <div class="cam-controls">
+        <span class="scanner-hint">Código QR del carnet</span>
+        <button class="btn btn-cam on" id="btn-cam" onclick="toggleCamara()">📷 Encender cámara</button>
+      </div>
+      <div id="scanner-area">
+        <div class="scanner-wrap apagado" id="scanner-wrap">
+          <div class="scanner-apagado-txt"><div style="font-size:36px;margin-bottom:8px">📷</div>Cámara apagada</div>
+        </div>
+      </div>
+      <button class="btn btn-secondary" style="margin-bottom:12px" onclick="abrirModalManual()">✏️ Registrar manualmente</button>
+      <div id="result-container"></div>
+      <button class="btn btn-primary hidden" id="btn-siguiente" onclick="siguienteEscaneo()">▶ Escanear siguiente</button>
+    </div>`;
+
+  await cargarMonitor();
+  suscribirTiempoReal();
+}
+
+function switchTabDir(tab) {
+  document.querySelectorAll('.tab').forEach((t,i) => t.classList.toggle('active',(i===0)===(tab==='monitor')));
+  document.getElementById('tab-monitor').classList.toggle('active', tab==='monitor');
+  document.getElementById('tab-dir-scanner').classList.toggle('active', tab==='scanner');
+  if (tab !== 'scanner') { detenerScanner(); camaraEncendida=false; actualizarBtnCam(); }
+}
+
+async function cargarMonitor() {
+  const hoy = new Date().toISOString().split('T')[0];
+  const hace1h = new Date(Date.now()-3600000).toTimeString().slice(0,8);
+  const { data } = await db.from('asistencia')
+    .select(`hora_entrada, estudiantes(nombres, apellidos, secciones(nombre, grados(nombre)), sedes(nombre))`)
+    .eq('fecha', hoy).order('hora_entrada', { ascending: false });
+  listaData = data || [];
+  actualizarVistaDirectivo();
+  document.getElementById('stat-total').textContent  = listaData.length;
+  document.getElementById('stat-ultima').textContent = listaData.filter(r=>r.hora_entrada>=hace1h).length;
+  document.getElementById('stat-sedes').textContent  = new Set(listaData.map(r=>r.estudiantes?.sedes?.nombre)).size;
+  const sedesU = [...new Set(listaData.map(r=>r.estudiantes?.sedes?.nombre).filter(Boolean))];
+  document.getElementById('filtros-sede').innerHTML =
+    `<button class="filtro-btn active" onclick="filtrarSede('todas',this)">Todas</button>` +
+    sedesU.map(s=>`<button class="filtro-btn" onclick="filtrarSede('${s}',this)">${s}</button>`).join('');
+}
+
+function actualizarVistaDirectivo() {
+  const datos = filtroSede==='todas' ? listaData : listaData.filter(r=>r.estudiantes?.sedes?.nombre===filtroSede);
+  document.getElementById('dir-count').textContent = datos.length;
+  const c = document.getElementById('dir-lista');
+  if (!datos.length) { c.innerHTML=`<div class="empty-state"><div class="empty-icon">📭</div>Sin registros aún</div>`; return; }
+  c.innerHTML = datos.map((r,i)=>{
+    const est=r.estudiantes;
+    return `<div class="lista-item">
+      <div class="lista-num">${datos.length-i}</div>
+      <div style="flex:1;min-width:0">
+        <div class="lista-nombre">${est?.apellidos}, ${est?.nombres}</div>
+        <div class="lista-meta">${est?.secciones?.grados?.nombre||'—'} · Sección ${est?.secciones?.nombre||'—'}</div>
+      </div>
+      <div style="display:flex;flex-direction:column;align-items:flex-end;gap:4px">
+        <div class="lista-hora">${r.hora_entrada?.slice(0,5)||'—'}</div>
+        <div class="lista-sede">${est?.sedes?.nombre||'—'}</div>
+      </div></div>`;
+  }).join('');
+}
+
+function filtrarSede(sede,btn) {
+  filtroSede=sede;
+  document.querySelectorAll('.filtro-btn').forEach(b=>b.classList.remove('active'));
+  btn.classList.add('active');
+  actualizarVistaDirectivo();
+}
+
+function suscribirTiempoReal() {
+  realtimeChannel = db.channel('asistencia-live')
+    .on('postgres_changes',{event:'INSERT',schema:'public',table:'asistencia'}, async (payload)=>{
+      const { data } = await db.from('asistencia')
+        .select(`hora_entrada, estudiantes(nombres, apellidos, secciones(nombre, grados(nombre)), sedes(nombre))`)
+        .eq('id', payload.new.id).single();
+      if (data) {
+        listaData.unshift(data);
+        actualizarVistaDirectivo();
+        const t = document.getElementById('stat-total');
+        if (t) t.textContent = parseInt(t.textContent||0)+1;
+        if (navigator.vibrate) navigator.vibrate(40);
+      }
+    }).subscribe();
+}
+
+
+// ══ TARDANZAS ════════════════════════════════════════════════
+const GRADOS_INICIAL = ['inicial 3 años','inicial 4 años','inicial 5 años',
+                        'inicial 3 a','inicial 4 a','inicial 5 a',
+                        'inicial3','inicial4','inicial5'];
+
+function esGradoInicial(gradoNombre) {
+  if (!gradoNombre) return false;
+  const g = gradoNombre.toLowerCase().trim();
+  return g.includes('inicial');
+}
+
+function calcularTardanza(hora, est) {
+  // hora formato HH:MM:SS
+  const [h, m] = hora.split(':').map(Number);
+  const minutos = h * 60 + m;
+  const gradoNombre = est?.secciones?.grados?.nombre || '';
+  const limiteMinutos = esGradoInicial(gradoNombre) ? (8*60+10) : (7*60+35);
+  return minutos > limiteMinutos;
+}
+
+function formatoLimite(gradoNombre) {
+  return esGradoInicial(gradoNombre) ? '08:10' : '07:35';
+}
+
+// ══ SONIDOS ══════════════════════════════════════════════════
+let audioCtx = null;
+
+// Inicializar audio en el primer toque (requerido por navegadores móviles)
+document.addEventListener('touchstart', () => {
+  if (!audioCtx) {
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  }
+}, { once: false, passive: true });
+
+function reproducirSonido(tipo) {
+  try {
+    const ctx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+    if (!audioCtx) audioCtx = ctx;
+    if (ctx.state === 'suspended') ctx.resume();
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+
+    if (tipo === 'exito') {
+      // Dos tonos ascendentes: bip-bip positivo
+      osc.frequency.setValueAtTime(880, ctx.currentTime);
+      osc.frequency.setValueAtTime(1320, ctx.currentTime + 0.12);
+      gain.gain.setValueAtTime(0.3, ctx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.35);
+      osc.start(ctx.currentTime);
+      osc.stop(ctx.currentTime + 0.35);
+    } else if (tipo === 'advertencia') {
+      // Tono medio sostenido
+      osc.frequency.setValueAtTime(660, ctx.currentTime);
+      gain.gain.setValueAtTime(0.25, ctx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.3);
+      osc.start(ctx.currentTime);
+      osc.stop(ctx.currentTime + 0.3);
+    } else if (tipo === 'error') {
+      // Tono grave descendente
+      osc.frequency.setValueAtTime(440, ctx.currentTime);
+      osc.frequency.setValueAtTime(220, ctx.currentTime + 0.15);
+      gain.gain.setValueAtTime(0.3, ctx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.4);
+      osc.start(ctx.currentTime);
+      osc.stop(ctx.currentTime + 0.4);
+    }
+  } catch(e) { /* navegador sin soporte */ }
+}
+
+
+// ══ TARDANZAS JS ═════════════════════════════════════════════
+let tardanzasData = [];
+let gradoTardSeleccionado = 'todos';
+let seccionTardSeleccionada = 'todas';
+
+async function cargarTardanzas() {
+  const hoy = new Date().toISOString().split('T')[0];
+  const { data } = await db.from('asistencia')
+    .select(`hora_entrada, tardanza,
+      estudiantes(id, apellidos, nombres, documento,
+        secciones(id, nombre, grados(id, nombre)))`)
+    .eq('fecha', hoy)
+    .eq('tardanza', true)
+    .order('hora_entrada', { ascending: true });
+
+  tardanzasData = data || [];
+  renderTardanzas();
+  buildChipsTard();
+}
+
+function buildChipsTard() {
+  const gradosMap = {};
+  tardanzasData.forEach(r => {
+    const g = r.estudiantes?.secciones?.grados;
+    if (g && !gradosMap[g.id]) gradosMap[g.id] = g.nombre;
+  });
+  const ordenados = Object.entries(gradosMap).sort((a,b) => a[1].localeCompare(b[1],'es',{numeric:true}));
+  const chips = document.getElementById('chips-grado-tard');
+  if (!chips) return;
+  chips.innerHTML = `<button class="chip active" onclick="seleccionarGradoTard('todos',this)">Todos</button>` +
+    ordenados.map(([id,nom]) =>
+      `<button class="chip" onclick="seleccionarGradoTard('${id}',this)">${nom}</button>`
+    ).join('');
+}
+
+function seleccionarGradoTard(gradoId, btn) {
+  gradoTardSeleccionado    = gradoId;
+  seccionTardSeleccionada  = 'todas';
+  document.querySelectorAll('#chips-grado-tard .chip').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active');
+
+  const sw = document.getElementById('seccion-tard-wrap');
+  if (gradoId === 'todos') { sw.style.display = 'none'; renderTardanzas(); return; }
+
+  const seccionesMap = {};
+  tardanzasData
+    .filter(r => r.estudiantes?.secciones?.grados?.id === gradoId)
+    .forEach(r => {
+      const s = r.estudiantes?.secciones;
+      if (s && !seccionesMap[s.id]) seccionesMap[s.id] = s.nombre;
+    });
+  const secOrdenadas = Object.entries(seccionesMap).sort((a,b) => a[1].localeCompare(b[1]));
+  const chipsSec = document.getElementById('chips-seccion-tard');
+  chipsSec.innerHTML = `<button class="chip active" onclick="seleccionarSeccionTard('todas',this)">Todas</button>` +
+    secOrdenadas.map(([id,nom]) =>
+      `<button class="chip" onclick="seleccionarSeccionTard('${id}',this)">Sección ${nom}</button>`
+    ).join('');
+  sw.style.display = 'block';
+  renderTardanzas();
+}
+
+function seleccionarSeccionTard(secId, btn) {
+  seccionTardSeleccionada = secId;
+  document.querySelectorAll('#chips-seccion-tard .chip').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active');
+  renderTardanzas();
+}
+
+function renderTardanzas() {
+  const c   = document.getElementById('tard-container');
+  const cnt = document.getElementById('count-tardanzas');
+  const sub = document.getElementById('tard-subtitle');
+  if (!c) return;
+
+  let datos = tardanzasData;
+  if (gradoTardSeleccionado !== 'todos')
+    datos = datos.filter(r => r.estudiantes?.secciones?.grados?.id === gradoTardSeleccionado);
+  if (seccionTardSeleccionada !== 'todas')
+    datos = datos.filter(r => r.estudiantes?.secciones?.id === seccionTardSeleccionada);
+
+  cnt.textContent = datos.length;
+  if (sub) sub.textContent = datos.length ? `${datos.length} tardanza${datos.length!==1?'s':''} registrada${datos.length!==1?'s':''}` : '';
+
+  if (!datos.length) {
+    c.innerHTML = '<div class="empty-state"><div class="empty-icon">🎉</div>Sin tardanzas hoy</div>';
+    return;
+  }
+
+  c.innerHTML = datos.map((r, i) => {
+    const est     = r.estudiantes;
+    const grado   = est?.secciones?.grados?.nombre || '—';
+    const seccion = est?.secciones?.nombre || '—';
+    const limite  = formatoLimite(grado);
+    return `<div class="lista-item" style="border-left:3px solid var(--error)">
+      <div class="lista-num" style="background:#fdecea;color:var(--error)">${i+1}</div>
+      <div style="flex:1;min-width:0">
+        <div class="lista-nombre">${est.apellidos}, ${est.nombres}</div>
+        <div class="lista-meta">${grado} · Sección ${seccion} · Límite ${limite}</div>
+      </div>
+      <div style="text-align:right;flex-shrink:0">
+        <div style="color:var(--error);font-size:12px;font-weight:600">🕐 ${r.hora_entrada?.slice(0,5)||'—'}</div>
+        <div style="font-size:11px;color:var(--text3)">Tarde</div>
+      </div>
+    </div>`;
+  }).join('');
+}
+
+// ══ PANEL ADMIN ═════════════════════════════════════════════
+let adminEstData = [];
+let adminUsrData = [];
+let gradosData = [];
+let sedesData = [];
+let tieneModalidad = true;
+let rolSeleccionado = 'profesor';
+
+function abrirAdmin() {
+  document.getElementById('admin-panel').classList.remove('hidden');
+  document.getElementById('fab-admin').classList.add('hidden');
+  cargarAdminEst();
+  cargarAdminUsr();
+  cargarGradosSedes();
+}
+
+function cerrarAdmin() {
+  document.getElementById('admin-panel').classList.add('hidden');
+  document.getElementById('fab-admin').classList.remove('hidden');
+  cancelarFormEst();
+  cancelarFormUsr();
+}
+
+function switchAdminTab(tab) {
+  document.querySelectorAll('.admin-tab').forEach((t,i) =>
+    t.classList.toggle('active', (i===0)===(tab==='estudiantes')));
+  document.getElementById('admin-tab-estudiantes').classList.toggle('active', tab==='estudiantes');
+  document.getElementById('admin-tab-usuarios').classList.toggle('active', tab==='usuarios');
+}
+
+// ── Mostrar FAB solo para admin ──────────────────────────────
+function mostrarFabAdmin() {
+  const fab = document.getElementById('fab-admin');
+  if (usuarioActual?.rol === 'admin') {
+    fab.classList.remove('hidden');
+  } else {
+    fab.classList.add('hidden');
+  }
+}
+
+// ── Cargar datos ─────────────────────────────────────────────
+async function cargarGradosSedes() {
+  const [{ data: grados }, { data: sedes }] = await Promise.all([
+    db.from('grados').select('id, nombre').order('nombre'),
+    db.from('sedes').select('id, nombre').order('nombre'),
+  ]);
+  gradosData = grados || [];
+  sedesData  = sedes  || [];
+
+  // Poblar selects de grado y sede en formulario estudiante
+  const selGrado = document.getElementById('est-grado');
+  if (selGrado) {
+    selGrado.innerHTML = '<option value="">Seleccionar grado...</option>' +
+      gradosData.map(g => `<option value="${g.id}">${g.nombre}</option>`).join('');
+  }
+  ['est-sede','usr-sede'].forEach(id => {
+    const sel = document.getElementById(id);
+    if (sel) sel.innerHTML = '<option value="">Seleccionar sede...</option>' +
+      sedesData.map(s => `<option value="${s.id}">${s.nombre}</option>`).join('');
+  });
+}
+
+async function cargarSeccionesForm() {
+  const gradoId = document.getElementById('est-grado').value;
+  const sel = document.getElementById('est-seccion');
+  sel.innerHTML = '<option value="">Seleccionar sección...</option>';
+  if (!gradoId) return;
+  const { data } = await db.from('secciones').select('id,nombre').eq('grado_id', gradoId).order('nombre');
+  sel.innerHTML = '<option value="">Seleccionar sección...</option>' +
+    (data||[]).map(s => `<option value="${s.id}">Sección ${s.nombre}</option>`).join('');
+}
+
+// ── ESTUDIANTES ──────────────────────────────────────────────
+async function cargarAdminEst() {
+  const { data } = await db.from('estudiantes')
+    .select('id, apellidos, nombres, documento, tipo_documento, tiene_modalidad, tipo_modalidad, sede_id, seccion_id, secciones(nombre, grados(nombre)), sedes(nombre)')
+    .order('apellidos');
+  adminEstData = data || [];
+  renderAdminEst(adminEstData);
+}
+
+function filtrarAdminEst() {
+  const q = document.getElementById('admin-buscar-est').value.toLowerCase();
+  const filtrado = q
+    ? adminEstData.filter(e => (e.apellidos+' '+e.nombres).toLowerCase().includes(q) || e.documento.includes(q))
+    : adminEstData;
+  renderAdminEst(filtrado);
+}
+
+function renderAdminEst(data) {
+  const c = document.getElementById('admin-lista-est');
+  if (!data.length) { c.innerHTML = '<div class="empty-state"><div class="empty-icon">👩‍🎓</div>Sin estudiantes</div>'; return; }
+  c.innerHTML = data.map(e => `
+    <div class="admin-item">
+      <div class="admin-item-info">
+        <div class="admin-item-nombre">${e.apellidos}, ${e.nombres}</div>
+        <div class="admin-item-meta">${e.secciones?.grados?.nombre||'—'} · Sec. ${e.secciones?.nombre||'—'} · ${e.documento}</div>
+      </div>
+      <div class="admin-item-actions">
+        <button class="btn-icon" onclick="mostrarFormEst('${e.id}')" title="Editar">✏️</button>
+        <button class="btn-icon danger" onclick="eliminarEstudiante('${e.id}','${e.apellidos} ${e.nombres}')" title="Eliminar">🗑️</button>
+      </div>
+    </div>`).join('');
+}
+
+function toggleModalidad(val) {
+  tieneModalidad = val;
+  document.getElementById('modal-si').classList.toggle('active', val);
+  document.getElementById('modal-no').classList.toggle('active', !val);
+  document.getElementById('tipo-modal-wrap').classList.toggle('hidden', !val);
+}
+
+function mostrarFormEst(id) {
+  const form = document.getElementById('form-est');
+  form.classList.remove('hidden');
+  form.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  document.getElementById('est-id').value = '';
+  document.getElementById('est-apellidos').value = '';
+  document.getElementById('est-nombres').value = '';
+  document.getElementById('est-documento').value = '';
+  document.getElementById('est-tipo-doc').value = 'dni';
+  document.getElementById('est-grado').value = '';
+  document.getElementById('est-seccion').innerHTML = '<option value="">Seleccionar sección...</option>';
+  document.getElementById('est-sede').value = '';
+  document.getElementById('est-tipo-modal').value = 'permiso_solo';
+  toggleModalidad(true);
+
+  if (!id) {
+    document.getElementById('form-est-title').textContent = 'Nuevo estudiante';
+    return;
+  }
+  // Editar: rellenar formulario
+  document.getElementById('form-est-title').textContent = 'Editar estudiante';
+  const est = adminEstData.find(e => e.id === id);
+  if (!est) return;
+  document.getElementById('est-id').value           = est.id;
+  document.getElementById('est-apellidos').value    = est.apellidos;
+  document.getElementById('est-nombres').value      = est.nombres;
+  document.getElementById('est-documento').value    = est.documento;
+  document.getElementById('est-tipo-doc').value     = est.tipo_documento;
+  document.getElementById('est-sede').value         = est.sede_id || '';
+  toggleModalidad(est.tiene_modalidad);
+  document.getElementById('est-tipo-modal').value   = est.tipo_modalidad || 'permiso_solo';
+
+  // Cargar grado y sección
+  if (est.seccion_id) {
+    db.from('secciones').select('id, nombre, grado_id').eq('id', est.seccion_id).single().then(({ data: sec }) => {
+      if (!sec) return;
+      document.getElementById('est-grado').value = sec.grado_id;
+      cargarSeccionesForm().then(() => {
+        document.getElementById('est-seccion').value = sec.id;
+      });
+    });
+  }
+}
+
+function cancelarFormEst() {
+  document.getElementById('form-est')?.classList.add('hidden');
+}
+
+async function guardarEstudiante() {
+  const id       = document.getElementById('est-id').value;
+  const apellidos= document.getElementById('est-apellidos').value.trim().toUpperCase();
+  const nombres  = document.getElementById('est-nombres').value.trim().toUpperCase();
+  const doc      = document.getElementById('est-documento').value.trim();
+  const tipoDoc  = document.getElementById('est-tipo-doc').value;
+  const seccionId= document.getElementById('est-seccion').value;
+  const sedeId   = document.getElementById('est-sede').value;
+  const tipoModal= document.getElementById('est-tipo-modal').value;
+
+  if (!apellidos || !nombres || !doc || !seccionId || !sedeId) {
+    alert('Completa todos los campos obligatorios.'); return;
+  }
+
+  const payload = {
+    apellidos, nombres,
+    documento:       doc,
+    tipo_documento:  tipoDoc,
+    qr_codigo:       doc.toUpperCase(),
+    seccion_id:      seccionId,
+    sede_id:         sedeId,
+    tiene_modalidad: tieneModalidad,
+    tipo_modalidad:  tieneModalidad ? tipoModal : null,
+  };
+
+  let error;
+  if (id) {
+    ({ error } = await db.from('estudiantes').update(payload).eq('id', id));
+  } else {
+    ({ error } = await db.from('estudiantes').insert(payload));
+  }
+
+  if (error) { alert('Error: ' + error.message); return; }
+  cancelarFormEst();
+  await cargarAdminEst();
+  document.getElementById('admin-buscar-est').value = '';
+}
+
+async function eliminarEstudiante(id, nombre) {
+  if (!confirm(`¿Eliminar a ${nombre}? Esta acción no se puede deshacer.`)) return;
+  const { error } = await db.from('estudiantes').delete().eq('id', id);
+  if (error) { alert('Error: ' + error.message); return; }
+  await cargarAdminEst();
+}
+
+// ── USUARIOS ─────────────────────────────────────────────────
+async function cargarAdminUsr() {
+  const { data } = await db.from('usuarios')
+    .select('id, nombre, email, rol, sede_id, sedes(nombre)')
+    .order('nombre');
+  adminUsrData = data || [];
+  renderAdminUsr(adminUsrData);
+}
+
+function filtrarAdminUsr() {
+  const q = document.getElementById('admin-buscar-usr').value.toLowerCase();
+  const filtrado = q
+    ? adminUsrData.filter(u => u.nombre.toLowerCase().includes(q) || u.email.toLowerCase().includes(q))
+    : adminUsrData;
+  renderAdminUsr(filtrado);
+}
+
+const TAG_ROL = { admin:'tag-admin', profesor:'tag-profesor', directivo:'tag-directivo' };
+const LABEL_ROL = { admin:'⚙️ Admin', profesor:'👨‍🏫 Profesor', directivo:'👑 Directivo' };
+
+function renderAdminUsr(data) {
+  const c = document.getElementById('admin-lista-usr');
+  if (!data.length) { c.innerHTML = '<div class="empty-state"><div class="empty-icon">👤</div>Sin usuarios</div>'; return; }
+  c.innerHTML = data.map(u => `
+    <div class="admin-item">
+      <div class="admin-item-info">
+        <div class="admin-item-nombre" style="display:flex;align-items:center;gap:8px">
+          ${u.nombre}
+          <span class="modal-tag ${TAG_ROL[u.rol]||'tag-profesor'}">${LABEL_ROL[u.rol]||u.rol}</span>
+        </div>
+        <div class="admin-item-meta">${u.email} · ${u.sedes?.nombre||'Sin sede'}</div>
+      </div>
+      <div class="admin-item-actions">
+        <button class="btn-icon" onclick="mostrarFormUsr('${u.id}')" title="Editar">✏️</button>
+        <button class="btn-icon danger" onclick="eliminarUsuario('${u.id}','${u.nombre}')" title="Eliminar">🗑️</button>
+      </div>
+    </div>`).join('');
+}
+
+function selRol(rol, btn) {
+  rolSeleccionado = rol;
+  document.querySelectorAll('.rol-chip').forEach(b => {
+    if (['profesor','directivo','admin'].some(r => b.textContent.includes(r.charAt(0).toUpperCase()+r.slice(1)) || b.onclick?.toString().includes(r)))
+      b.classList.remove('active');
+  });
+  btn.classList.add('active');
+  document.getElementById('usr-rol').value = rol;
+}
+
+function mostrarFormUsr(id) {
+  const form = document.getElementById('form-usr');
+  form.classList.remove('hidden');
+  form.scrollIntoView({ behavior:'smooth', block:'start' });
+  document.getElementById('usr-id').value       = '';
+  document.getElementById('usr-nombre').value   = '';
+  document.getElementById('usr-email').value    = '';
+  document.getElementById('usr-password').value = '';
+  document.getElementById('usr-sede').value     = '';
+  document.getElementById('usr-rol').value      = 'profesor';
+  document.querySelectorAll('#form-usr .rol-chip').forEach((b,i) => b.classList.toggle('active', i===0));
+  document.getElementById('usr-pass-wrap').classList.remove('hidden');
+
+  if (!id) { document.getElementById('form-usr-title').textContent = 'Nuevo usuario'; return; }
+
+  document.getElementById('form-usr-title').textContent = 'Editar usuario';
+  document.getElementById('usr-pass-wrap').classList.add('hidden'); // no cambiar pass al editar
+  const usr = adminUsrData.find(u => u.id === id);
+  if (!usr) return;
+  document.getElementById('usr-id').value     = usr.id;
+  document.getElementById('usr-nombre').value = usr.nombre;
+  document.getElementById('usr-email').value  = usr.email;
+  document.getElementById('usr-sede').value   = usr.sede_id || '';
+  document.getElementById('usr-rol').value    = usr.rol;
+  document.querySelectorAll('#form-usr .rol-chip').forEach(b => {
+    const r = b.getAttribute('onclick')?.match(/'(\w+)'/)?.[1];
+    b.classList.toggle('active', r === usr.rol);
+  });
+}
+
+function cancelarFormUsr() {
+  document.getElementById('form-usr')?.classList.add('hidden');
+}
+
+async function guardarUsuario() {
+  const id     = document.getElementById('usr-id').value;
+  const nombre = document.getElementById('usr-nombre').value.trim();
+  const email  = document.getElementById('usr-email').value.trim();
+  const pass   = document.getElementById('usr-password').value;
+  const sedeId = document.getElementById('usr-sede').value;
+  const rol    = document.getElementById('usr-rol').value;
+
+  if (!nombre || !email || !sedeId) { alert('Completa todos los campos.'); return; }
+
+  if (id) {
+    // Editar — solo actualiza tabla usuarios
+    const { error } = await db.from('usuarios').update({ nombre, rol, sede_id: sedeId }).eq('id', id);
+    if (error) { alert('Error: ' + error.message); return; }
+  } else {
+    // Crear — llama a Supabase Admin API a través de una Edge Function
+    // Por ahora usa SQL directo vía RPC para crear el auth user
+    if (!pass || pass.length < 6) { alert('La contraseña debe tener al menos 6 caracteres.'); return; }
+
+    // Crear usuario en auth usando signup (se confirma automáticamente con el trigger)
+    const { data: authData, error: authErr } = await db.auth.signUp({
+      email, password: pass,
+      options: { data: { nombre, rol } }
+    });
+    if (authErr) { alert('Error al crear usuario: ' + authErr.message); return; }
+
+    // Actualizar sede y rol en tabla usuarios (el trigger ya creó la fila)
+    if (authData?.user) {
+      await db.from('usuarios').update({ nombre, rol, sede_id: sedeId }).eq('id', authData.user.id);
+      // Confirmar email automáticamente
+      await supabaseAdmin('UPDATE auth.users SET email_confirmed_at = now() WHERE id = $1', [authData.user.id]);
+    }
+  }
+
+  cancelarFormUsr();
+  await cargarAdminUsr();
+  document.getElementById('admin-buscar-usr').value = '';
+}
+
+async function eliminarUsuario(id, nombre) {
+  if (!confirm(`¿Eliminar usuario ${nombre}? Esta acción no se puede deshacer.`)) return;
+  const { error } = await db.from('usuarios').delete().eq('id', id);
+  if (error) { alert('Error: ' + error.message); return; }
+  await cargarAdminUsr();
+}
+
+</script>
+
+<!-- BOTÓN FLOTANTE ADMIN -->
+<button class="fab hidden" id="fab-admin" onclick="abrirAdmin()" title="Panel Admin">⚙️</button>
+
+<!-- PANEL ADMIN -->
+<div class="admin-panel hidden" id="admin-panel">
+  <div class="admin-topbar">
+    <button class="admin-back" onclick="cerrarAdmin()">← Volver</button>
+    <div class="admin-title">⚙️ Panel Administrador</div>
+  </div>
+  <div class="admin-content">
+    <div class="admin-tabs">
+      <button class="admin-tab active" onclick="switchAdminTab('estudiantes')">👩‍🎓 Estudiantes</button>
+      <button class="admin-tab" onclick="switchAdminTab('usuarios')">👤 Docentes</button>
+    </div>
+
+    <!-- TAB ESTUDIANTES -->
+    <div class="admin-tab-panel active" id="admin-tab-estudiantes">
+      <div class="search-admin">
+        <span class="search-icon">🔍</span>
+        <input class="field-input" id="admin-buscar-est" placeholder="Buscar por nombre o DNI..." oninput="filtrarAdminEst()">
+      </div>
+      <button class="btn btn-primary" style="margin-bottom:14px" onclick="mostrarFormEst(null)">+ Agregar estudiante</button>
+
+      <!-- Formulario estudiante -->
+      <div class="form-section hidden" id="form-est">
+        <div class="form-section-title" id="form-est-title">Nuevo estudiante</div>
+        <input type="hidden" id="est-id">
+        <div class="form-grid">
+          <div class="form-field form-full">
+            <div class="field-label">Apellidos</div>
+            <input class="field-input" id="est-apellidos" placeholder="GARCIA LOPEZ">
+          </div>
+          <div class="form-field form-full">
+            <div class="field-label">Nombres</div>
+            <input class="field-input" id="est-nombres" placeholder="Juan Carlos">
+          </div>
+          <div class="form-field">
+            <div class="field-label">Tipo documento</div>
+            <select class="field-input" id="est-tipo-doc" onchange="actualizarPlaceholderDoc()">
+              <option value="dni">DNI</option>
+              <option value="pasaporte">Pasaporte</option>
+            </select>
+          </div>
+          <div class="form-field">
+            <div class="field-label">N° Documento</div>
+            <input class="field-input" id="est-documento" placeholder="12345678" maxlength="20">
+          </div>
+          <div class="form-field">
+            <div class="field-label">Grado</div>
+            <select class="field-input" id="est-grado" onchange="cargarSeccionesForm()">
+              <option value="">Seleccionar...</option>
+            </select>
+          </div>
+          <div class="form-field">
+            <div class="field-label">Sección</div>
+            <select class="field-input" id="est-seccion">
+              <option value="">Seleccionar...</option>
+            </select>
+          </div>
+          <div class="form-field form-full">
+            <div class="field-label">Sede</div>
+            <select class="field-input" id="est-sede">
+              <option value="">Seleccionar...</option>
+            </select>
+          </div>
+          <div class="form-field form-full">
+            <div class="field-label">¿Tiene modalidad de transporte?</div>
+            <div class="rol-chips">
+              <button class="rol-chip" id="modal-no" onclick="toggleModalidad(false)">No</button>
+              <button class="rol-chip active" id="modal-si" onclick="toggleModalidad(true)">Sí</button>
+            </div>
+          </div>
+          <div class="form-field form-full" id="tipo-modal-wrap">
+            <div class="field-label">Tipo de modalidad</div>
+            <select class="field-input" id="est-tipo-modal">
+              <option value="permiso_solo">Permiso para movilizarse solo</option>
+              <option value="movilidad_escolar">Movilidad escolar particular</option>
+              <option value="persona_autorizada">Persona mayor autorizada</option>
+            </select>
+          </div>
+        </div>
+        <div style="display:flex;gap:10px;margin-top:14px">
+          <button class="btn btn-secondary" style="flex:1" onclick="cancelarFormEst()">Cancelar</button>
+          <button class="btn btn-primary" style="flex:1" onclick="guardarEstudiante()">Guardar</button>
+        </div>
+      </div>
+
+      <div id="admin-lista-est"></div>
+    </div>
+
+    <!-- TAB USUARIOS -->
+    <div class="admin-tab-panel" id="admin-tab-usuarios">
+      <div class="search-admin">
+        <span class="search-icon">🔍</span>
+        <input class="field-input" id="admin-buscar-usr" placeholder="Buscar por nombre o correo..." oninput="filtrarAdminUsr()">
+      </div>
+      <button class="btn btn-primary" style="margin-bottom:14px" onclick="mostrarFormUsr(null)">+ Agregar docente/usuario</button>
+
+      <!-- Formulario usuario -->
+      <div class="form-section hidden" id="form-usr">
+        <div class="form-section-title" id="form-usr-title">Nuevo usuario</div>
+        <input type="hidden" id="usr-id">
+        <div class="form-grid">
+          <div class="form-field form-full">
+            <div class="field-label">Nombre completo</div>
+            <input class="field-input" id="usr-nombre" placeholder="Juan García">
+          </div>
+          <div class="form-field form-full">
+            <div class="field-label">Correo electrónico</div>
+            <input class="field-input" id="usr-email" placeholder="juan@colegio.edu.pe" type="email">
+          </div>
+          <div class="form-field form-full" id="usr-pass-wrap">
+            <div class="field-label">Contraseña</div>
+            <input class="field-input" id="usr-password" placeholder="Mínimo 6 caracteres" type="password">
+          </div>
+          <div class="form-field form-full">
+            <div class="field-label">Sede</div>
+            <select class="field-input" id="usr-sede">
+              <option value="">Seleccionar...</option>
+            </select>
+          </div>
+          <div class="form-field form-full">
+            <div class="field-label">Rol</div>
+            <div class="rol-chips">
+              <button class="rol-chip active" onclick="selRol('profesor',this)">👨‍🏫 Profesor</button>
+              <button class="rol-chip" onclick="selRol('directivo',this)">👑 Directivo</button>
+              <button class="rol-chip" onclick="selRol('admin',this)">⚙️ Admin</button>
+            </div>
+            <input type="hidden" id="usr-rol" value="profesor">
+          </div>
+        </div>
+        <div style="display:flex;gap:10px;margin-top:14px">
+          <button class="btn btn-secondary" style="flex:1" onclick="cancelarFormUsr()">Cancelar</button>
+          <button class="btn btn-primary" style="flex:1" onclick="guardarUsuario()">Guardar</button>
+        </div>
+      </div>
+
+      <div id="admin-lista-usr"></div>
+    </div>
+  </div>
+</div>
+
+</body>
+</html>

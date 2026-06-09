@@ -1,0 +1,682 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Dashboard — Registro Escolar</title>
+<script src="https://unpkg.com/@supabase/supabase-js@2"></script>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
+<style>
+  @import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=DM+Mono:wght@400;500&display=swap');
+
+  :root {
+    --bg: #f0f2f8;
+    --surface: #ffffff;
+    --surface2: #f4f5f9;
+    --border: #e2e5f0;
+    --accent: #4264d0;
+    --accent2: #6c5ce7;
+    --success: #0d9e5c;
+    --error: #c0392b;
+    --warning: #c47a00;
+    --text: #1a1d2e;
+    --text2: #5a5f7a;
+    --text3: #9ba0b8;
+    --radius: 14px;
+    --radius-sm: 8px;
+    --shadow: 0 1px 4px rgba(0,0,0,.07), 0 4px 16px rgba(0,0,0,.05);
+  }
+
+  * { box-sizing:border-box; margin:0; padding:0; }
+  body { font-family:'DM Sans',sans-serif; background:var(--bg); color:var(--text); min-height:100vh; }
+
+  /* TOPBAR */
+  .topbar { background:var(--surface); border-bottom:1px solid var(--border); padding:14px 24px; display:flex; align-items:center; justify-content:space-between; box-shadow:var(--shadow); position:sticky; top:0; z-index:10; }
+  .topbar-left { display:flex; align-items:center; gap:12px; }
+  .topbar-logo { width:38px; height:38px; border-radius:10px; overflow:hidden; }
+  .topbar-logo img { width:100%; height:100%; object-fit:cover; }
+  .topbar-title { font-size:17px; font-weight:700; color:var(--text); }
+  .topbar-sub { font-size:12px; color:var(--text2); }
+  .logout-btn { background:none; border:1.5px solid var(--border); border-radius:var(--radius-sm); padding:7px 14px; color:var(--text2); font-size:13px; font-family:'DM Sans',sans-serif; cursor:pointer; }
+  .logout-btn:hover { border-color:var(--accent); color:var(--accent); }
+
+  /* CONTENIDO */
+  .container { max-width:1100px; margin:0 auto; padding:24px 16px; }
+
+  /* FILTROS */
+  .filtros-bar { background:var(--surface); border:1px solid var(--border); border-radius:var(--radius); padding:16px 20px; margin-bottom:24px; display:flex; align-items:center; gap:12px; flex-wrap:wrap; box-shadow:var(--shadow); }
+  .filtro-group { display:flex; flex-direction:column; gap:4px; }
+  .filtro-label { font-size:11px; font-weight:600; color:var(--text2); text-transform:uppercase; letter-spacing:.4px; }
+  .filtro-select { background:var(--surface2); border:1.5px solid var(--border); border-radius:var(--radius-sm); padding:8px 12px; font-family:'DM Sans',sans-serif; font-size:14px; color:var(--text); outline:none; cursor:pointer; min-width:130px; }
+  .filtro-select:focus { border-color:var(--accent); }
+  .btn-aplicar { background:linear-gradient(135deg,var(--accent),var(--accent2)); color:#fff; border:none; border-radius:var(--radius-sm); padding:10px 20px; font-family:'DM Sans',sans-serif; font-size:14px; font-weight:600; cursor:pointer; margin-top:16px; transition:opacity .15s; }
+  .btn-aplicar:hover { opacity:.9; }
+  .btn-exportar { background:var(--surface2); color:var(--text); border:1.5px solid var(--border); border-radius:var(--radius-sm); padding:10px 16px; font-family:'DM Sans',sans-serif; font-size:13px; font-weight:500; cursor:pointer; margin-top:16px; }
+
+  /* STATS CARDS */
+  .stats-grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(180px,1fr)); gap:14px; margin-bottom:24px; }
+  .stat-card { background:var(--surface); border:1px solid var(--border); border-radius:var(--radius); padding:18px 20px; box-shadow:var(--shadow); position:relative; overflow:hidden; }
+  .stat-card::before { content:''; position:absolute; top:0; left:0; right:0; height:3px; }
+  .stat-card.blue::before   { background:linear-gradient(90deg,var(--accent),var(--accent2)); }
+  .stat-card.green::before  { background:linear-gradient(90deg,#0a8a50,var(--success)); }
+  .stat-card.red::before    { background:linear-gradient(90deg,#a93226,var(--error)); }
+  .stat-card.orange::before { background:linear-gradient(90deg,#a86000,var(--warning)); }
+  .stat-num { font-size:32px; font-weight:700; color:var(--text); margin-bottom:4px; }
+  .stat-label { font-size:13px; color:var(--text2); }
+  .stat-pct { font-size:12px; font-weight:600; margin-top:6px; }
+  .stat-pct.green { color:var(--success); }
+  .stat-pct.red   { color:var(--error); }
+
+  /* GRID DE GRÁFICAS */
+  .charts-grid { display:grid; grid-template-columns:1fr 1fr; gap:16px; margin-bottom:24px; }
+  @media(max-width:700px) { .charts-grid { grid-template-columns:1fr; } }
+  .chart-card { background:var(--surface); border:1px solid var(--border); border-radius:var(--radius); padding:20px; box-shadow:var(--shadow); }
+  .chart-card.full { grid-column:1/-1; }
+  .chart-title { font-size:14px; font-weight:600; color:var(--text); margin-bottom:16px; display:flex; align-items:center; gap:8px; }
+  .chart-wrap { position:relative; height:220px; }
+  .chart-wrap.tall { height:280px; }
+
+  /* TABLA */
+  .tabla-card { background:var(--surface); border:1px solid var(--border); border-radius:var(--radius); padding:20px; box-shadow:var(--shadow); margin-bottom:24px; overflow-x:auto; }
+  .tabla-title { font-size:14px; font-weight:600; color:var(--text); margin-bottom:16px; }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th { background:var(--surface2); color:var(--text2); font-weight:600; padding:10px 14px; text-align:left; border-bottom:1px solid var(--border); font-size:12px; text-transform:uppercase; letter-spacing:.3px; }
+  td { padding:10px 14px; border-bottom:1px solid var(--border); color:var(--text); }
+  tr:last-child td { border-bottom:none; }
+  tr:hover td { background:var(--surface2); }
+  .badge { display:inline-block; padding:2px 8px; border-radius:20px; font-size:11px; font-weight:600; }
+  .badge-red   { background:#fdecea; color:var(--error); }
+  .badge-green { background:#e8f5e9; color:var(--success); }
+  .rank-num { width:28px; height:28px; border-radius:50%; display:inline-flex; align-items:center; justify-content:center; font-size:12px; font-weight:700; }
+  .rank-1 { background:#fff3cd; color:#856404; }
+  .rank-2 { background:#f0f0f0; color:#555; }
+  .rank-3 { background:#fde8d8; color:#8b4513; }
+  .rank-n { background:var(--surface2); color:var(--text2); }
+
+  /* LOGIN */
+  #login-overlay { position:fixed; inset:0; background:var(--bg); display:flex; align-items:center; justify-content:center; z-index:100; }
+  .login-box { background:var(--surface); border:1px solid var(--border); border-radius:var(--radius); padding:32px 28px; width:100%; max-width:360px; box-shadow:var(--shadow); display:flex; flex-direction:column; gap:16px; }
+  .field-label { font-size:12px; font-weight:600; color:var(--text2); text-transform:uppercase; letter-spacing:.4px; margin-bottom:5px; }
+  .field-input { width:100%; background:var(--surface2); border:1.5px solid var(--border); border-radius:var(--radius-sm); padding:12px 14px; font-family:'DM Sans',sans-serif; font-size:14px; color:var(--text); outline:none; }
+  .field-input:focus { border-color:var(--accent); }
+  .btn-login { background:linear-gradient(135deg,var(--accent),var(--accent2)); color:#fff; border:none; border-radius:var(--radius-sm); padding:13px; font-family:'DM Sans',sans-serif; font-size:15px; font-weight:600; cursor:pointer; width:100%; }
+  .error-login { background:#fdecea; border:1px solid #f5c0bc; border-radius:var(--radius-sm); padding:10px 14px; font-size:13px; color:var(--error); display:none; }
+
+  .spinner-center { display:flex; align-items:center; justify-content:center; padding:40px; }
+  .spinner { width:28px; height:28px; border:3px solid var(--border); border-top-color:var(--accent); border-radius:50%; animation:spin .7s linear infinite; }
+  @keyframes spin { to{transform:rotate(360deg)} }
+  .hidden { display:none !important; }
+  .empty-dash { text-align:center; padding:32px; color:var(--text3); font-size:14px; }
+</style>
+</head>
+<body>
+
+<!-- LOGIN -->
+<div id="login-overlay">
+  <div class="login-box">
+    <div style="text-align:center">
+      <img src="https://play-lh.googleusercontent.com/pXFWipKGJaN4Jy3r3u_fly2qn7qEcNEPmg8GgLREB2BCrup_hqMFQAqygDrjLHCmKOs" style="width:56px;height:56px;border-radius:14px;object-fit:cover;margin-bottom:10px">
+      <div style="font-size:18px;font-weight:700">Dashboard Escolar</div>
+      <div style="font-size:13px;color:var(--text2);margin-top:4px">Innova Schools Huacho</div>
+    </div>
+    <div>
+      <div class="field-label">Correo</div>
+      <input class="field-input" type="email" id="login-email" placeholder="usuario@colegio.edu.pe">
+    </div>
+    <div>
+      <div class="field-label">Contraseña</div>
+      <input class="field-input" type="password" id="login-pass" placeholder="••••••••">
+    </div>
+    <div class="error-login" id="login-err"></div>
+    <button class="btn-login" id="btn-login" onclick="loginDash()">Ingresar</button>
+  </div>
+</div>
+
+<!-- DASHBOARD -->
+<div id="dashboard" class="hidden">
+  <div class="topbar">
+    <div class="topbar-left">
+      <div class="topbar-logo">
+        <img src="https://play-lh.googleusercontent.com/pXFWipKGJaN4Jy3r3u_fly2qn7qEcNEPmg8GgLREB2BCrup_hqMFQAqygDrjLHCmKOs">
+      </div>
+      <div>
+        <div class="topbar-title">Dashboard de Asistencia</div>
+        <div class="topbar-sub" id="dash-usuario">Innova Schools Huacho</div>
+      </div>
+    </div>
+    <button class="logout-btn" onclick="logoutDash()">Salir</button>
+  </div>
+
+  <div class="container">
+
+    <!-- FILTROS -->
+    <div class="filtros-bar">
+      <div class="filtro-group">
+        <div class="filtro-label">Vista</div>
+        <select class="filtro-select" id="fil-vista" onchange="cambiarVista()">
+          <option value="dia">Día específico</option>
+          <option value="mes" selected>Mes</option>
+          <option value="anio">Año</option>
+        </select>
+      </div>
+      <div class="filtro-group" id="grupo-dia" style="display:none">
+        <div class="filtro-label">Fecha</div>
+        <input type="date" class="filtro-select" id="fil-fecha">
+      </div>
+      <div class="filtro-group" id="grupo-mes">
+        <div class="filtro-label">Mes</div>
+        <select class="filtro-select" id="fil-mes"></select>
+      </div>
+      <div class="filtro-group" id="grupo-anio">
+        <div class="filtro-label">Año</div>
+        <select class="filtro-select" id="fil-anio"></select>
+      </div>
+      <div class="filtro-group">
+        <div class="filtro-label">Grado</div>
+        <select class="filtro-select" id="fil-grado">
+          <option value="todos">Todos</option>
+        </select>
+      </div>
+      <div class="filtro-group">
+        <div class="filtro-label">Sección</div>
+        <select class="filtro-select" id="fil-seccion">
+          <option value="todas">Todas</option>
+        </select>
+      </div>
+      <div style="display:flex;gap:8px;align-items:flex-end;margin-top:0">
+        <button class="btn-aplicar" onclick="aplicarFiltros()">📊 Actualizar</button>
+        <button class="btn-exportar" onclick="exportarCSV()">⬇ Exportar CSV</button>
+      </div>
+    </div>
+
+    <!-- STATS -->
+    <div class="stats-grid" id="stats-grid">
+      <div class="stat-card blue">
+        <div class="stat-num" id="s-total">—</div>
+        <div class="stat-label">Registros totales</div>
+      </div>
+      <div class="stat-card green">
+        <div class="stat-num" id="s-puntuales">—</div>
+        <div class="stat-label">Puntuales</div>
+        <div class="stat-pct green" id="s-pct-puntual">—%</div>
+      </div>
+      <div class="stat-card red">
+        <div class="stat-num" id="s-tardanzas">—</div>
+        <div class="stat-label">Tardanzas</div>
+        <div class="stat-pct red" id="s-pct-tard">—%</div>
+      </div>
+      <div class="stat-card orange">
+        <div class="stat-num" id="s-dias">—</div>
+        <div class="stat-label">Días con registro</div>
+      </div>
+    </div>
+
+    <!-- GRÁFICAS FILA 1 -->
+    <div class="charts-grid">
+      <div class="chart-card">
+        <div class="chart-title">🟢 Puntuales vs ⏰ Tardanzas</div>
+        <div class="chart-wrap"><canvas id="chart-torta"></canvas></div>
+      </div>
+      <div class="chart-card">
+        <div class="chart-title">📅 Comparación por día de la semana</div>
+        <div class="chart-wrap"><canvas id="chart-semana"></canvas></div>
+      </div>
+      <div class="chart-card full">
+        <div class="chart-title">📈 Evolución diaria del período</div>
+        <div class="chart-wrap tall"><canvas id="chart-evolucion"></canvas></div>
+      </div>
+    </div>
+
+    <!-- GRÁFICA GRADOS -->
+    <div class="chart-card" style="margin-bottom:16px">
+      <div class="chart-title">🎓 Asistencia por grado y sección</div>
+      <div class="chart-wrap tall"><canvas id="chart-grados"></canvas></div>
+    </div>
+
+    <!-- RANKING TARDANZAS -->
+    <div class="tabla-card">
+      <div class="tabla-title">🏆 Ranking — Alumnos con más tardanzas</div>
+      <div id="tabla-ranking">
+        <div class="spinner-center"><div class="spinner"></div></div>
+      </div>
+    </div>
+
+    <!-- TABLA DETALLE -->
+    <div class="tabla-card">
+      <div class="tabla-title">📋 Detalle de registros</div>
+      <div id="tabla-detalle">
+        <div class="spinner-center"><div class="spinner"></div></div>
+      </div>
+    </div>
+
+  </div>
+</div>
+
+<script>
+// ══ CONFIGURACIÓN ════════════════════════════════════════════
+const SUPABASE_URL = 'https://hennltwjstseuibuopva.supabase.co';
+const SUPABASE_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Imhlbm5sdHdqc3RzZXVpYnVvcHZhIiwicm9sZSI6ImFub24iLCJpYXQiOjE3Nzk2NTk0NzIsImV4cCI6MjA5NTIzNTQ3Mn0.-8xX2k3ALSnHVjBbDdVcF-MR4B6r1S_YeC2fUVfnWE8';
+
+const { createClient } = supabase;
+const db = createClient(SUPABASE_URL, SUPABASE_KEY);
+
+let chartTorta, chartSemana, chartEvol, chartGrados;
+let todosRegistros = [];
+let gradosCache = [];
+
+const DIAS = ['Dom','Lun','Mar','Mié','Jue','Vie','Sáb'];
+const MESES_NOMBRES = ['Enero','Febrero','Marzo','Abril','Mayo','Junio','Julio','Agosto','Septiembre','Octubre','Noviembre','Diciembre'];
+
+// ══ AUTH ════════════════════════════════════════════════════
+async function loginDash() {
+  const email = document.getElementById('login-email').value.trim();
+  const pass  = document.getElementById('login-pass').value;
+  const btn   = document.getElementById('btn-login');
+  const err   = document.getElementById('login-err');
+  err.style.display = 'none';
+  btn.textContent = '...';  btn.disabled = true;
+
+  const { data, error } = await db.auth.signInWithPassword({ email, password: pass });
+  if (error) {
+    err.textContent = 'Correo o contraseña incorrectos.';
+    err.style.display = 'block';
+    btn.textContent = 'Ingresar'; btn.disabled = false; return;
+  }
+
+  // Verificar rol
+  const { data: usr } = await db.from('usuarios').select('nombre,rol').eq('id', data.user.id).single();
+  if (!usr || !['admin','directivo'].includes(usr.rol)) {
+    err.textContent = 'No tienes acceso al dashboard.';
+    err.style.display = 'block';
+    await db.auth.signOut();
+    btn.textContent = 'Ingresar'; btn.disabled = false; return;
+  }
+
+  document.getElementById('dash-usuario').textContent = usr.nombre + ' · ' + (usr.rol === 'admin' ? 'Administrador' : 'Directivo');
+  document.getElementById('login-overlay').classList.add('hidden');
+  document.getElementById('dashboard').classList.remove('hidden');
+  inicializarFiltros();
+  await cargarGrados();
+  await aplicarFiltros();
+}
+
+async function logoutDash() {
+  await db.auth.signOut();
+  location.reload();
+}
+
+db.auth.getSession().then(async ({ data: { session } }) => {
+  if (!session) return;
+  const { data: usr } = await db.from('usuarios').select('nombre,rol').eq('id', session.user.id).single();
+  if (usr && ['admin','directivo'].includes(usr.rol)) {
+    document.getElementById('dash-usuario').textContent = usr.nombre + ' · ' + (usr.rol === 'admin' ? 'Administrador' : 'Directivo');
+    document.getElementById('login-overlay').classList.add('hidden');
+    document.getElementById('dashboard').classList.remove('hidden');
+    inicializarFiltros();
+    await cargarGrados();
+    await aplicarFiltros();
+  }
+});
+
+// ══ INICIALIZAR FILTROS ══════════════════════════════════════
+function inicializarFiltros() {
+  const hoy   = new Date();
+  const anio  = hoy.getFullYear();
+  const mes   = hoy.getMonth();
+
+  // Años: desde 2024 hasta año actual
+  const selAnio = document.getElementById('fil-anio');
+  for (let y = 2024; y <= anio + 1; y++) {
+    const opt = document.createElement('option');
+    opt.value = y; opt.textContent = y;
+    if (y === anio) opt.selected = true;
+    selAnio.appendChild(opt);
+  }
+
+  // Meses
+  const selMes = document.getElementById('fil-mes');
+  MESES_NOMBRES.forEach((m, i) => {
+    const opt = document.createElement('option');
+    opt.value = i + 1; opt.textContent = m;
+    if (i === mes) opt.selected = true;
+    selMes.appendChild(opt);
+  });
+
+  // Fecha por defecto hoy
+  document.getElementById('fil-fecha').value = hoy.toISOString().split('T')[0];
+}
+
+function cambiarVista() {
+  const vista = document.getElementById('fil-vista').value;
+  document.getElementById('grupo-dia').style.display  = vista === 'dia'  ? 'flex' : 'none';
+  document.getElementById('grupo-mes').style.display  = vista !== 'anio' ? 'flex' : 'none';
+  document.getElementById('grupo-anio').style.display = 'flex';
+}
+
+async function cargarGrados() {
+  const { data } = await db.from('grados').select('id,nombre').order('nombre');
+  gradosCache = data || [];
+  const sel = document.getElementById('fil-grado');
+  gradosCache.forEach(g => {
+    const opt = document.createElement('option');
+    opt.value = g.id; opt.textContent = g.nombre;
+    sel.appendChild(opt);
+  });
+
+  document.getElementById('fil-grado').addEventListener('change', async () => {
+    const gradoId = document.getElementById('fil-grado').value;
+    const selSec  = document.getElementById('fil-seccion');
+    selSec.innerHTML = '<option value="todas">Todas</option>';
+    if (gradoId === 'todos') return;
+    const { data: secs } = await db.from('secciones').select('id,nombre').eq('grado_id', gradoId).order('nombre');
+    (secs||[]).forEach(s => {
+      const opt = document.createElement('option');
+      opt.value = s.id; opt.textContent = 'Sección ' + s.nombre;
+      selSec.appendChild(opt);
+    });
+  });
+}
+
+// ══ CARGAR DATOS ════════════════════════════════════════════
+async function aplicarFiltros() {
+  // Mostrar spinners
+  document.getElementById('tabla-ranking').innerHTML = '<div class="spinner-center"><div class="spinner"></div></div>';
+  document.getElementById('tabla-detalle').innerHTML = '<div class="spinner-center"><div class="spinner"></div></div>';
+
+  const vista   = document.getElementById('fil-vista').value;
+  const anio    = parseInt(document.getElementById('fil-anio').value);
+  const mes     = parseInt(document.getElementById('fil-mes').value);
+  const fecha   = document.getElementById('fil-fecha').value;
+  const gradoId = document.getElementById('fil-grado').value;
+  const secId   = document.getElementById('fil-seccion').value;
+
+  // Calcular rango de fechas
+  let fechaDesde, fechaHasta;
+  if (vista === 'dia') {
+    fechaDesde = fechaHasta = fecha;
+  } else if (vista === 'mes') {
+    fechaDesde = `${anio}-${String(mes).padStart(2,'0')}-01`;
+    const ultimoDia = new Date(anio, mes, 0).getDate();
+    fechaHasta = `${anio}-${String(mes).padStart(2,'0')}-${ultimoDia}`;
+  } else {
+    fechaDesde = `${anio}-01-01`;
+    fechaHasta = `${anio}-12-31`;
+  }
+
+  // Query base
+  let query = db.from('asistencia')
+    .select(`fecha, hora_entrada, tardanza,
+      estudiantes(id, apellidos, nombres, documento,
+        secciones(id, nombre, grados(id, nombre)))`)
+    .gte('fecha', fechaDesde)
+    .lte('fecha', fechaHasta)
+    .order('fecha', { ascending: true })
+    .order('hora_entrada', { ascending: true });
+
+  // Filtros adicionales
+  if (gradoId !== 'todos') {
+    // filtrar por grado post-query
+  }
+
+  const { data, error } = await query;
+  if (error) { console.error(error); return; }
+
+  let registros = data || [];
+
+  // Filtrar grado/sección en JS
+  if (gradoId !== 'todos') registros = registros.filter(r => r.estudiantes?.secciones?.grados?.id === gradoId);
+  if (secId !== 'todas')   registros = registros.filter(r => r.estudiantes?.secciones?.id === secId);
+
+  todosRegistros = registros;
+  renderDashboard(registros, fechaDesde, fechaHasta, vista);
+}
+
+// ══ RENDER DASHBOARD ═════════════════════════════════════════
+function renderDashboard(data, desde, hasta, vista) {
+  const total      = data.length;
+  const tardanzas  = data.filter(r => r.tardanza).length;
+  const puntuales  = total - tardanzas;
+  const dias       = new Set(data.map(r => r.fecha)).size;
+
+  // Stats
+  document.getElementById('s-total').textContent     = total;
+  document.getElementById('s-puntuales').textContent = puntuales;
+  document.getElementById('s-tardanzas').textContent = tardanzas;
+  document.getElementById('s-dias').textContent      = dias;
+  document.getElementById('s-pct-puntual').textContent = total ? Math.round(puntuales/total*100)+'% puntuales' : '—';
+  document.getElementById('s-pct-tard').textContent    = total ? Math.round(tardanzas/total*100)+'% tardanzas' : '—';
+
+  // Gráficas
+  renderChartTorta(puntuales, tardanzas);
+  renderChartSemana(data);
+  renderChartEvolucion(data, desde, hasta, vista);
+  renderChartGrados(data);
+  renderRanking(data);
+  renderTablaDetalle(data);
+}
+
+// ── Gráfica torta ────────────────────────────────────────────
+function renderChartTorta(puntuales, tardanzas) {
+  const ctx = document.getElementById('chart-torta').getContext('2d');
+  if (chartTorta) chartTorta.destroy();
+  chartTorta = new Chart(ctx, {
+    type: 'doughnut',
+    data: {
+      labels: ['Puntuales', 'Tardanzas'],
+      datasets: [{ data: [puntuales, tardanzas],
+        backgroundColor: ['#0d9e5c','#c0392b'],
+        borderWidth: 0, hoverOffset: 6 }]
+    },
+    options: {
+      responsive: true, maintainAspectRatio: false,
+      plugins: {
+        legend: { position:'bottom', labels:{ font:{family:'DM Sans',size:12}, padding:16 } },
+        tooltip: { callbacks: { label: ctx => ` ${ctx.label}: ${ctx.raw} (${Math.round(ctx.raw/(puntuales+tardanzas||1)*100)}%)` } }
+      }
+    }
+  });
+}
+
+// ── Gráfica por día de semana ────────────────────────────────
+function renderChartSemana(data) {
+  const ctx = document.getElementById('chart-semana').getContext('2d');
+  if (chartSemana) chartSemana.destroy();
+
+  const semanaP = [0,0,0,0,0,0,0];
+  const semanaT = [0,0,0,0,0,0,0];
+  data.forEach(r => {
+    const d = new Date(r.fecha + 'T00:00:00').getDay();
+    if (r.tardanza) semanaT[d]++; else semanaP[d]++;
+  });
+
+  // Solo días lunes-viernes
+  const labels = ['Lun','Mar','Mié','Jue','Vie'];
+  const idxs   = [1,2,3,4,5];
+
+  chartSemana = new Chart(ctx, {
+    type: 'bar',
+    data: {
+      labels,
+      datasets: [
+        { label:'Puntuales', data: idxs.map(i=>semanaP[i]), backgroundColor:'#0d9e5c', borderRadius:6 },
+        { label:'Tardanzas', data: idxs.map(i=>semanaT[i]), backgroundColor:'#c0392b', borderRadius:6 },
+      ]
+    },
+    options: {
+      responsive: true, maintainAspectRatio: false,
+      plugins: { legend:{ labels:{ font:{family:'DM Sans',size:12} } } },
+      scales: {
+        x: { stacked:false, grid:{display:false}, ticks:{font:{family:'DM Sans'}} },
+        y: { beginAtZero:true, ticks:{font:{family:'DM Sans'},stepSize:1} }
+      }
+    }
+  });
+}
+
+// ── Evolución diaria ─────────────────────────────────────────
+function renderChartEvolucion(data, desde, hasta, vista) {
+  const ctx = document.getElementById('chart-evolucion').getContext('2d');
+  if (chartEvol) chartEvol.destroy();
+
+  // Agrupar por fecha
+  const porFecha = {};
+  data.forEach(r => {
+    if (!porFecha[r.fecha]) porFecha[r.fecha] = { p:0, t:0 };
+    if (r.tardanza) porFecha[r.fecha].t++; else porFecha[r.fecha].p++;
+  });
+
+  const fechas   = Object.keys(porFecha).sort();
+  const labels   = fechas.map(f => {
+    const d = new Date(f + 'T00:00:00');
+    return vista === 'anio'
+      ? MESES_NOMBRES[d.getMonth()].slice(0,3) + ' ' + d.getDate()
+      : d.getDate() + '/' + (d.getMonth()+1);
+  });
+
+  chartEvol = new Chart(ctx, {
+    type: 'line',
+    data: {
+      labels,
+      datasets: [
+        { label:'Puntuales', data: fechas.map(f=>porFecha[f].p),
+          borderColor:'#0d9e5c', backgroundColor:'rgba(13,158,92,.1)',
+          fill:true, tension:.3, pointRadius:3 },
+        { label:'Tardanzas', data: fechas.map(f=>porFecha[f].t),
+          borderColor:'#c0392b', backgroundColor:'rgba(192,57,43,.08)',
+          fill:true, tension:.3, pointRadius:3 },
+      ]
+    },
+    options: {
+      responsive: true, maintainAspectRatio: false,
+      plugins: { legend:{ labels:{ font:{family:'DM Sans',size:12} } } },
+      scales: {
+        x: { grid:{display:false}, ticks:{ font:{family:'DM Sans',size:11}, maxRotation:45 } },
+        y: { beginAtZero:true, ticks:{ font:{family:'DM Sans'}, stepSize:1 } }
+      }
+    }
+  });
+}
+
+// ── Gráfica por grado ────────────────────────────────────────
+function renderChartGrados(data) {
+  const ctx = document.getElementById('chart-grados').getContext('2d');
+  if (chartGrados) chartGrados.destroy();
+
+  const gradosMap = {};
+  data.forEach(r => {
+    const g = r.estudiantes?.secciones?.grados?.nombre || 'Sin grado';
+    const s = r.estudiantes?.secciones?.nombre || '';
+    const key = `${g} ${s}`.trim();
+    if (!gradosMap[key]) gradosMap[key] = { p:0, t:0 };
+    if (r.tardanza) gradosMap[key].t++; else gradosMap[key].p++;
+  });
+
+  const labels = Object.keys(gradosMap).sort((a,b) => a.localeCompare(b,'es',{numeric:true}));
+
+  chartGrados = new Chart(ctx, {
+    type: 'bar',
+    data: {
+      labels,
+      datasets: [
+        { label:'Puntuales', data: labels.map(k=>gradosMap[k].p), backgroundColor:'#4264d0', borderRadius:4 },
+        { label:'Tardanzas', data: labels.map(k=>gradosMap[k].t), backgroundColor:'#f5a623', borderRadius:4 },
+      ]
+    },
+    options: {
+      responsive: true, maintainAspectRatio: false,
+      plugins: { legend:{ labels:{ font:{family:'DM Sans',size:12} } } },
+      scales: {
+        x: { grid:{display:false}, ticks:{ font:{family:'DM Sans',size:10}, maxRotation:45 } },
+        y: { beginAtZero:true, stacked:false, ticks:{ font:{family:'DM Sans'} } }
+      }
+    }
+  });
+}
+
+// ── Ranking tardanzas ────────────────────────────────────────
+function renderRanking(data) {
+  const tardanzasAlumno = {};
+  data.filter(r => r.tardanza).forEach(r => {
+    const id  = r.estudiantes?.id;
+    const nom = `${r.estudiantes?.apellidos}, ${r.estudiantes?.nombres}`;
+    const gra = r.estudiantes?.secciones?.grados?.nombre || '—';
+    const sec = r.estudiantes?.secciones?.nombre || '—';
+    if (!tardanzasAlumno[id]) tardanzasAlumno[id] = { nom, gra, sec, cnt:0 };
+    tardanzasAlumno[id].cnt++;
+  });
+
+  const ranking = Object.values(tardanzasAlumno).sort((a,b) => b.cnt - a.cnt).slice(0,20);
+  const c = document.getElementById('tabla-ranking');
+
+  if (!ranking.length) { c.innerHTML = '<div class="empty-dash">🎉 Sin tardanzas en el período seleccionado</div>'; return; }
+
+  c.innerHTML = `<table>
+    <thead><tr>
+      <th>#</th><th>Estudiante</th><th>Grado</th><th>Sección</th><th>Tardanzas</th>
+    </tr></thead>
+    <tbody>${ranking.map((r,i) => `<tr>
+      <td><span class="rank-num ${i===0?'rank-1':i===1?'rank-2':i===2?'rank-3':'rank-n'}">${i+1}</span></td>
+      <td style="font-weight:500">${r.nom}</td>
+      <td>${r.gra}</td>
+      <td>Sección ${r.sec}</td>
+      <td><span class="badge badge-red">⏰ ${r.cnt}</span></td>
+    </tr>`).join('')}</tbody>
+  </table>`;
+}
+
+// ── Tabla detalle ────────────────────────────────────────────
+function renderTablaDetalle(data) {
+  const c = document.getElementById('tabla-detalle');
+  if (!data.length) { c.innerHTML = '<div class="empty-dash">Sin registros en el período seleccionado</div>'; return; }
+
+  // Mostrar últimos 100
+  const muestra = data.slice(-100).reverse();
+  c.innerHTML = `<table>
+    <thead><tr>
+      <th>Fecha</th><th>Estudiante</th><th>Grado</th><th>Sección</th><th>Hora</th><th>Estado</th>
+    </tr></thead>
+    <tbody>${muestra.map(r => {
+      const est = r.estudiantes;
+      const fecha = new Date(r.fecha + 'T00:00:00');
+      const fechaFmt = fecha.getDate() + '/' + (fecha.getMonth()+1) + '/' + fecha.getFullYear();
+      return `<tr>
+        <td style="font-family:'DM Mono',monospace;font-size:12px">${fechaFmt}</td>
+        <td style="font-weight:500">${est?.apellidos}, ${est?.nombres}</td>
+        <td>${est?.secciones?.grados?.nombre||'—'}</td>
+        <td>Sec. ${est?.secciones?.nombre||'—'}</td>
+        <td style="font-family:'DM Mono',monospace;font-size:12px">${r.hora_entrada?.slice(0,5)||'—'}</td>
+        <td><span class="badge ${r.tardanza?'badge-red':'badge-green'}">${r.tardanza?'⏰ Tardanza':'✅ Puntual'}</span></td>
+      </tr>`;
+    }).join('')}</tbody>
+  </table><div style="font-size:12px;color:var(--text3);margin-top:10px;text-align:right">Mostrando últimos ${muestra.length} de ${data.length} registros</div>`;
+}
+
+// ══ EXPORTAR CSV ═════════════════════════════════════════════
+function exportarCSV() {
+  if (!todosRegistros.length) { alert('No hay datos para exportar.'); return; }
+  const encabezado = 'Fecha,Apellidos,Nombres,DNI,Grado,Sección,Hora,Estado';
+  const filas = todosRegistros.map(r => {
+    const est = r.estudiantes;
+    return [
+      r.fecha,
+      est?.apellidos || '',
+      est?.nombres || '',
+      est?.documento || '',
+      est?.secciones?.grados?.nombre || '',
+      est?.secciones?.nombre || '',
+      r.hora_entrada?.slice(0,5) || '',
+      r.tardanza ? 'Tardanza' : 'Puntual'
+    ].join(',');
+  });
+  const csv  = [encabezado, ...filas].join('\n');
+  const blob = new Blob([csv], { type:'text/csv;charset=utf-8;' });
+  const url  = URL.createObjectURL(blob);
+  const a    = document.createElement('a');
+  a.href = url;
+  a.download = `asistencia_${new Date().toISOString().split('T')[0]}.csv`;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+</script>
+</body>
+</html>
